@@ -7,7 +7,6 @@ import {
   resolveWalletMessageRatePolicy,
 } from "@/lib/wallet-message-rate-limit"
 import { getRoomTTL } from "@/lib/ephemeral-cleanup"
-import { applyActiveMessageFilters } from "@/lib/message-retention"
 import { type NextRequest, NextResponse } from "next/server"
 import { validateMessage, ValidationErrorType } from "@/lib/middleware/message-validation"
 import { insertMessageIdempotent } from "@/lib/messages/idempotency"
@@ -52,13 +51,12 @@ export async function GET(request: NextRequest) {
     }
 
     const now = new Date().toISOString()
-    const { data, error } = await applyActiveMessageFilters(
-      supabase
+    const { data, error } = await supabase
       .from("messages")
       .select("*, profiles(display_name, avatar_url)")
-      .eq("room_id", roomId),
-      now,
-    )
+      .eq("room_id", roomId)
+      .or(`expires_at.is.null,expires_at.gt.${now}`)
+      .or(`retention_expires_at.is.null,retention_expires_at.gt.${now}`)
       .order("created_at", { ascending: false })
       .range(offset, offset + limit - 1)
 
