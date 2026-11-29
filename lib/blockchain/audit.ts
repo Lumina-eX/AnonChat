@@ -6,7 +6,7 @@ import {
 } from "@/lib/blockchain/stellar-service";
 import { getExplorerUrl, loadStellarConfig } from "@/lib/blockchain/stellar-config";
 import { logBlockchainOperation, generateCorrelationId } from "@/lib/blockchain/logger";
-import { verifyStellarTransaction } from "@/lib/blockchain/transaction-verification";
+import { verifyAuditTransaction } from "@/lib/blockchain/audit-verification";
 
 type AuditStatus = "pending" | "submitted" | "failed";
 
@@ -147,7 +147,7 @@ export async function recordGroupAuditEvent({
   }
 
   if (result.success && result.transactionHash) {
-    const verification = await verifyStellarTransaction({
+    const verification = await verifyAuditTransaction({
       supabase,
       transactionHash: result.transactionHash,
       groupActionEventId: eventId,

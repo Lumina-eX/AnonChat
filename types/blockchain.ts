@@ -50,7 +50,8 @@ export type StellarTransactionVerificationStatus =
   | "successful"
   | "failed"
   | "pending"
-  | "invalid";
+  | "invalid"
+  | "unverifiable";
 
 export interface StellarTransactionVerificationResult {
   transactionHash: string;
@@ -59,10 +60,89 @@ export interface StellarTransactionVerificationResult {
   groupActionEventId: string | null;
   groupId: string | null;
   ledger: number | null;
+  ledgerCloseTime: string | null;
   memo: string | null;
+  network: string | null;
   error: string | null;
   verifiedAt: string;
   explorerUrl: string | null;
+  /** True when the same hash + outcome was already recorded (idempotent re-run). */
+  idempotent?: boolean;
+  /** Details about individual operation validation results. */
+  operationValidation?: OperationValidationResult | null;
+}
+
+// ── Audit verification types ──────────────────────────────────────────────────
+
+export type AuditVerificationStatus =
+  | "pending"
+  | "successful"
+  | "failed"
+  | "unverifiable";
+
+export interface OperationValidationResult {
+  operationType: string | null;
+  sourceAccount: string | null;
+  destinationAccount: string | null;
+  assetCode: string | null;
+  amount: string | null;
+  valid: boolean;
+  error: string | null;
+}
+
+export interface ExpectedOperationConstraints {
+  /** Expected Stellar operation type, e.g. "payment". */
+  operationType?: string;
+  /** Source account must match this address. */
+  sourceAccount?: string;
+  /** Destination account must match this address. */
+  destinationAccount?: string;
+  /** Asset code, e.g. "XLM" or "USDC". */
+  assetCode?: string;
+  /** Minimum amount required (string to avoid floating-point issues). */
+  minimumAmount?: string;
+}
+
+export interface AuditVerificationInput {
+  supabase?: import("@supabase/supabase-js").SupabaseClient | any;
+  transactionHash: string;
+  groupActionEventId?: string | null;
+  groupId?: string | null;
+  expectedMemo?: string | null;
+  expectedOperation?: ExpectedOperationConstraints | null;
+  /**
+   * Maximum number of retry attempts on retryable network errors.
+   * Defaults to 3.
+   */
+  maxRetries?: number;
+  /**
+   * Base delay in milliseconds for exponential back-off between retries.
+   * Defaults to 500.
+   */
+  retryDelayMs?: number;
+}
+
+export interface AuditVerificationRecord {
+  id?: string;
+  transaction_hash: string;
+  group_action_event_id: string | null;
+  group_id: string | null;
+  status: AuditVerificationStatus;
+  verified: boolean;
+  network: string | null;
+  ledger: number | null;
+  ledger_close_time: string | null;
+  memo: string | null;
+  operation_type: string | null;
+  operation_source_account: string | null;
+  operation_destination: string | null;
+  operation_asset: string | null;
+  operation_amount: string | null;
+  operation_valid: boolean | null;
+  error_message: string | null;
+  retry_count: number;
+  verified_at: string;
+  created_at?: string;
 }
 
 export interface VerificationResponse {
