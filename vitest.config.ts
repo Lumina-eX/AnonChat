@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     environment: "happy-dom",
     include: [
+      "lib/blockchain/audit-verification.test.ts",
       "lib/blockchain/group-verification.test.ts",
       "lib/blockchain/transaction-verification.test.ts",
       "lib/utils/stellar-address.test.ts",

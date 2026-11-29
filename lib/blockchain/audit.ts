@@ -3,7 +3,7 @@ import type { AuditEventType } from "@/types/blockchain";
 import { submitAuditEvent } from "@/lib/blockchain/stellar-service";
 import { getExplorerUrl, loadStellarConfig } from "@/lib/blockchain/stellar-config";
 import { logBlockchainOperation, generateCorrelationId } from "@/lib/blockchain/logger";
-import { verifyStellarTransaction } from "@/lib/blockchain/transaction-verification";
+import { verifyAuditTransaction } from "@/lib/blockchain/audit-verification";
 
 type SupabaseErrorLike = { message: string };
 type SupabaseMutationResult = PromiseLike<{ error: SupabaseErrorLike | null }>;
@@ -124,7 +124,7 @@ export async function recordGroupAuditEvent({
   const result = await submitAuditEvent(groupId, eventId, eventType, metadataHash, maxFee);
 
   if (result.success && result.transactionHash) {
-    const verification = await verifyStellarTransaction({
+    const verification = await verifyAuditTransaction({
       supabase,
       transactionHash: result.transactionHash,
       groupActionEventId: eventId,

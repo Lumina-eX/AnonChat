@@ -41,7 +41,7 @@ function verificationLogContext({
 }) {
   return {
     transactionHash,
-    groupActionEventId,
+    ...(groupActionEventId ? { groupActionEventId } : {}),
     ...(groupId ? { groupId } : {}),
   };
 }
@@ -80,6 +80,8 @@ export function buildVerificationResult({
       groupActionEventId,
       groupId,
       ledger: null,
+      ledgerCloseTime: null,
+      network: null,
       memo: null,
       error: "Invalid Stellar transaction hash",
       verifiedAt: now.toISOString(),
@@ -111,6 +113,8 @@ export function buildVerificationResult({
     groupActionEventId,
     groupId,
     ledger: transaction?.ledger ?? null,
+    ledgerCloseTime: transaction?.created_at ?? null,
+    network: null,
     memo: transaction?.memo ?? null,
     error: memoError ?? statusError,
     verifiedAt: now.toISOString(),
