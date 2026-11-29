@@ -105,12 +105,15 @@ export async function GET(
     }
 
     const groupCreatedAt: string | null = group.created_at ?? null
+    const activeAt = new Date().toISOString()
 
     // Total messages — count only, never select content columns.
     const { count: totalMessages, error: totalError } = await supabase
       .from("messages")
       .select("id", { count: "exact", head: true })
       .eq("room_id", groupId)
+      .or(`expires_at.is.null,expires_at.gt.${activeAt}`)
+      .or(`retention_expires_at.is.null,retention_expires_at.gt.${activeAt}`)
 
     if (totalError) {
       console.error("[groups/statistics] totalMessages error:", totalError)
@@ -158,6 +161,8 @@ export async function GET(
       .eq("room_id", groupId)
       .gte("created_at", cutoff)
       .not("user_id", "is", null)
+      .or(`expires_at.is.null,expires_at.gt.${activeAt}`)
+      .or(`retention_expires_at.is.null,retention_expires_at.gt.${activeAt}`)
 
     if (activeError) {
       console.error("[groups/statistics] activeMembers error:", activeError)
@@ -192,6 +197,8 @@ export async function GET(
         .eq("room_id", groupId)
         .gte("created_at", rangeStart)
         .lt("created_at", rangeEndExclusive.toISOString())
+        .or(`expires_at.is.null,expires_at.gt.${activeAt}`)
+        .or(`retention_expires_at.is.null,retention_expires_at.gt.${activeAt}`)
 
       if (dailyError) {
         console.error("[groups/statistics] messagesPerDay error:", dailyError)
