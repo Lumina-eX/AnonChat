@@ -243,10 +243,11 @@ function TransactionHashDisplay({
         <a
           href={explorerUrl}
           target="_blank"
-          rel="noreferrer noopener"
+          rel="noopener noreferrer"
           className="inline-flex items-center gap-1.5 text-xs text-primary hover:underline font-medium"
+          aria-label="View transaction on Stellar explorer (opens in new tab)"
         >
-          <ExternalLink className="h-3 w-3" />
+          <ExternalLink className="h-3 w-3" aria-hidden="true" />
           View on StellarExpert
         </a>
       )}

@@ -2,9 +2,10 @@
 
 import { useEffect, useState } from "react"
 import * as Dialog from "@radix-ui/react-dialog"
-import { ExternalLink, Loader2, ScrollText } from "lucide-react"
+import { Loader2, ScrollText } from "lucide-react"
 import toast from "react-hot-toast"
 import { cn } from "@/lib/utils"
+import { StellarExplorerLink } from "./stellar-explorer-link"
 
 type AuditEvent = {
   eventId: string
@@ -131,16 +132,16 @@ export function GroupAuditDialog({
                     <span>Target: {displayId(event.targetUserId)}</span>
                   </div>
 
-                  {event.transactionHash && event.explorerUrl && (
-                    <a
-                      href={event.explorerUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="mt-2 inline-flex items-center gap-1.5 text-xs text-primary hover:underline"
-                    >
-                      {displayId(event.transactionHash)}
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
+                  {event.transactionHash && (
+                    <div className="mt-2">
+                      <StellarExplorerLink
+                        txHash={event.transactionHash}
+                        variant="compact"
+                        className="text-xs"
+                      >
+                        {displayId(event.transactionHash)}
+                      </StellarExplorerLink>
+                    </div>
                   )}
 
                   {event.error && (

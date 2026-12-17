@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   XCircle,
   Clock,
-  ExternalLink,
   Copy,
   Check,
   RefreshCw,
@@ -25,6 +24,7 @@ import type {
   StellarWalletTransaction,
   StellarTransactionHistoryResponse,
 } from "@/types/blockchain";
+import { StellarExplorerLink } from "./stellar-explorer-link";
 
 interface StellarTransactionHistoryDialogProps {
   walletAddress: string | null;
@@ -410,6 +410,7 @@ export function StellarTransactionHistoryDialog({
                           onClick={() => handleCopyHash(tx.hash)}
                           className="hover:text-foreground transition p-1"
                           title="Copy transaction hash"
+                          aria-label="Copy transaction hash"
                         >
                           {copiedHash === tx.hash ? (
                             <Check className="h-3 w-3 text-emerald-400" />
@@ -419,15 +420,13 @@ export function StellarTransactionHistoryDialog({
                         </button>
                       </div>
 
-                      <a
-                        href={tx.explorerUrl}
-                        target="_blank"
-                        rel="noreferrer noopener"
-                        className="inline-flex items-center gap-1 text-primary hover:underline font-medium"
+                      <StellarExplorerLink
+                        txHash={tx.hash}
+                        network={network}
+                        variant="compact"
                       >
-                        <span>View on StellarExpert</span>
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
+                        View on StellarExpert
+                      </StellarExplorerLink>
                     </div>
                   </li>
                 ))}

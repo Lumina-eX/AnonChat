@@ -6,11 +6,11 @@ import {
   CheckCircle2,
   AlertCircle,
   Clock,
-  ExternalLink,
   Loader2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toast } from "react-hot-toast";
+import { StellarExplorerBadge } from "./stellar-explorer-link";
 
 interface BlockchainAttempt {
   id: string;
@@ -98,14 +98,7 @@ export function BlockchainStatusBadge({
       <div className="flex items-center gap-1.5 text-emerald-400">
         <CheckCircle2 className="h-3.5 w-3.5" />
         <span className="text-xs font-medium">Anchored</span>
-        <a
-          href={`https://stellar.expert/explorer/testnet/tx/${stellarTxHash}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-emerald-400/70 hover:text-emerald-400"
-        >
-          <ExternalLink className="h-3 w-3" />
-        </a>
+        <StellarExplorerBadge txHash={stellarTxHash} />
       </div>
     );
   }
