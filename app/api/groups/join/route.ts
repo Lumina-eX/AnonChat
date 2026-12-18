@@ -4,10 +4,18 @@ import {
   validateInviteCode,
   incrementInviteUseCount,
 } from "@/lib/groups/invite";
+import {
+  buildInvitationEventKey,
+  outcomeForInvalidInvite,
+  recordInvitationEvent,
+} from "@/lib/groups/invitation-analytics";
 import { recordGroupAuditEvent } from "@/lib/blockchain/audit";
 import { notifyGroupAdded } from "@/lib/notifications/service";
 
 export async function POST(request: NextRequest) {
+  // Set once an invite code is being used, so unexpected errors are counted.
+  let attempt: { eventKey: string; code: string } | null = null;
+
   try {
     const supabase = await createClient();
 
@@ -29,9 +37,24 @@ export async function POST(request: NextRequest) {
 
     const { code } = body as { code?: string };
 
+    if (typeof code === "string" && code.trim()) {
+      attempt = {
+        code,
+        eventKey: buildInvitationEventKey({
+          userId: user.id,
+          code,
+          idempotencyKey: request.headers.get("Idempotency-Key"),
+        }),
+      };
+    }
+
     const validation = await validateInviteCode(supabase, code ?? "");
 
     if (!validation.valid) {
+      const outcome = outcomeForInvalidInvite(validation.status);
+      if (attempt && outcome) {
+        await recordInvitationEvent(attempt.eventKey, attempt.code, outcome);
+      }
       console.warn(
         `[groups/join] Invalid invite attempt — user: ${user.id}, code: ${
           code ?? "(none)"
@@ -64,7 +87,8 @@ export async function POST(request: NextRequest) {
       .single();
 
     if (membershipError) {
-      // Unique constraint violation — user is already a member
+      // Unique constraint violation — user is already a member.
+      // Not an analytics event: no join was attempted, and retries land here.
       if (membershipError.code === "23505") {
         console.info(
           `[groups/join] User ${user.id} is already a member of group ${roomId}`,
@@ -75,6 +99,10 @@ export async function POST(request: NextRequest) {
         });
       }
       throw membershipError;
+    }
+
+    if (attempt) {
+      await recordInvitationEvent(attempt.eventKey, attempt.code, "joined");
     }
 
     // Atomically increment invite usage count (non-blocking on failure)
@@ -123,6 +151,10 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error("[groups/join] POST /api/groups/join error:", error);
+    // Ignored by the database if this attempt was already recorded as a join.
+    if (attempt) {
+      await recordInvitationEvent(attempt.eventKey, attempt.code, "failed");
+    }
     return NextResponse.json(
       { error: "Failed to join group" },
       { status: 500 },
