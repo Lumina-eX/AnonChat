@@ -245,6 +245,7 @@ future-dated challenge cannot be retried either.
   used, rewrites it with `used: true` keeping its expiry (`KEEPTTL`), then
   returns the previous value. It runs as one step inside Redis, so two
   concurrent requests with the same challenge yield at most one session.
+  `KEEPTTL` requires Redis 6.0 or newer.
 - **In memory:** the record is read and marked in the same tick, with no
   `await` in between.
 
