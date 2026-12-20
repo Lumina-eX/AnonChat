@@ -35,6 +35,7 @@ export default defineConfig({
       "tests/stellar-network-config-validation.test.ts",
       "tests/message-revisions-sql.test.ts",
       "tests/message-revisions-api.test.ts",
+      "components/message-history-dialog.test.tsx",
     ],
     globals: false,
   },
