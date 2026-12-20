@@ -34,6 +34,7 @@ export default defineConfig({
       "tests/stellar-transaction-state-machine.test.ts",
       "tests/stellar-network-config-validation.test.ts",
       "tests/message-revisions-sql.test.ts",
+      "tests/message-revisions-api.test.ts",
     ],
     globals: false,
   },
