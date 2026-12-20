@@ -24,6 +24,7 @@ import {
   ForwardMessageDialog,
   type ForwardedMessage,
 } from "@/components/forward-message-dialog";
+import { MessageHistoryDialog } from "@/components/message-history-dialog";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import toast from "react-hot-toast";
 import ConnectWallet from "@/components/wallet-connector";
@@ -63,6 +64,7 @@ import {
   X,
   ShieldCheck,
   Reply,
+  History,
 } from "lucide-react";
 import { StellarNetworkStatus } from "@/components/stellar-network-status";
 import { handleRovingKeyDown, useFocusTrap, useMediaQuery } from "@/lib/a11y";
@@ -109,6 +111,8 @@ interface DBMessage {
   };
   is_forwarded?: boolean | null;
   forwarded_original_created_at?: string | null;
+  edited_at?: string | null;
+  revision_count?: number | null;
 }
 
 /** Debounce before a composer edit is written to the draft store. */
@@ -141,6 +145,9 @@ function ChatPageInner() {
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const [roomMembersOpen, setRoomMembersOpen] = useState(false);
   const [forwardMessageId, setForwardMessageId] = useState<string | null>(
+    null,
+  );
+  const [historyMessage, setHistoryMessage] = useState<ChatMessage | null>(
     null,
   );
   const [memberPanelMobileOpen, setMemberPanelMobileOpen] = useState(false);
@@ -380,6 +387,8 @@ function ChatPageInner() {
         senderName: message.profiles?.display_name,
         isForwarded: Boolean(message.is_forwarded),
         forwardedOriginalAt: message.forwarded_original_created_at ?? null,
+        editedAt: message.edited_at ?? null,
+        revisionCount: message.revision_count ?? 0,
       };
     },
     [currentUser?.id],
@@ -901,6 +910,8 @@ function ChatPageInner() {
       if (event.key === "Escape") {
         // The forward dialog (Radix) handles its own Escape.
         if (forwardMessageId) return;
+        // So does the edit history dialog.
+        if (historyMessage) return;
         if (replyingToMessage) {
           setReplyingToMessage(null);
         } else if (roomMembersOpen) {
@@ -913,10 +924,14 @@ function ChatPageInner() {
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [forwardMessageId, roomMembersOpen, mobileSidebarOpen, replyingToMessage]);
+  }, [forwardMessageId, historyMessage, roomMembersOpen, mobileSidebarOpen, replyingToMessage]);
 
   const handleForwardMessage = useCallback((message: ChatMessage) => {
     setForwardMessageId(message.id);
+  }, []);
+
+  const handleShowHistory = useCallback((message: ChatMessage) => {
+    setHistoryMessage(message);
   }, []);
 
   const handleMessageForwarded = useCallback(
@@ -1613,6 +1628,7 @@ function ChatPageInner() {
                                   onReply={handleReplyToMessage}
                                   onJumpToMessage={handleScrollToMessage}
                                   onForward={handleForwardMessage}
+                                  onShowHistory={handleShowHistory}
                                 />
                               </div>
                             </ContextMenu.Trigger>
@@ -1636,6 +1652,14 @@ function ChatPageInner() {
                                 >
                                   <Copy className="h-4 w-4" /> Copy text
                                 </ContextMenu.Item>
+                                {message.author === "me" && (message.revisionCount ?? 0) > 0 && (
+                                  <ContextMenu.Item
+                                    onSelect={() => handleShowHistory(message)}
+                                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 outline-none data-[highlighted]:bg-muted/60"
+                                  >
+                                    <History className="h-4 w-4" /> View edit history
+                                  </ContextMenu.Item>
+                                )}
                               </ContextMenu.Content>
                             </ContextMenu.Portal>
                           </ContextMenu.Root>
@@ -1796,6 +1820,12 @@ function ChatPageInner() {
                       if (!open) setForwardMessageId(null);
                     }}
                     onForwarded={handleMessageForwarded}
+                  />
+                  <MessageHistoryDialog
+                    message={historyMessage}
+                    onOpenChange={(open) => {
+                      if (!open) setHistoryMessage(null);
+                    }}
                   />
                   <GroupAuditDialog
                     groupId={selectedChat.id}
