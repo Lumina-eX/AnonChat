@@ -13,6 +13,7 @@ export default defineConfig({
       "components/GroupVerificationBadge.test.tsx",
       "components/invite-members-dialog.test.tsx",
       "components/chat-message-bubble.test.tsx",
+      "components/link-preview-card.test.tsx",
       "components/chat-accessibility.test.tsx",
       "components/MessageItem.test.tsx",
       "src/components/MessageInput.test.tsx",

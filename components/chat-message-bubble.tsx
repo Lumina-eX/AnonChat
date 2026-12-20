@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import { cn } from "@/lib/utils";
 import { LinkifiedText } from "@/components/linkified-text";
+import { LinkPreviewCard } from "@/components/link-preview-card";
+import { getPreviewCandidates } from "@/lib/link-preview/urls";
 import { Forward, Pin, Reply } from "lucide-react";
 
 export type Reaction = {
@@ -77,8 +79,13 @@ export function ChatMessageBubble({
   onReply,
   onJumpToMessage,
   onForward,
+  enableLinkPreviews = true,
 }: ChatMessageBubbleProps) {
   const isMe = message.author === "me";
+  const previewUrl =
+    enableLinkPreviews && message.status !== "sending"
+      ? getPreviewCandidates(message.text)[0]
+      : undefined;
   const [showPicker, setShowPicker] = useState(false);
   const senderLabel = isMe ? "You" : message.senderName || "Group member";
 
@@ -246,6 +253,10 @@ export function ChatMessageBubble({
         >
           <LinkifiedText text={message.text} searchQuery={searchQuery} />
         </p>
+
+        {previewUrl && (
+          <LinkPreviewCard key={previewUrl} url={previewUrl} messageId={message.id} isMe={isMe} />
+        )}
 
         {isAdmin && onTogglePin && (
           <button
