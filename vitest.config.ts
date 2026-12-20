@@ -33,6 +33,7 @@ export default defineConfig({
       "tests/group-message-statistics.test.ts",
       "tests/stellar-transaction-state-machine.test.ts",
       "tests/stellar-network-config-validation.test.ts",
+      "tests/link-preview-urls.test.ts",
     ],
     globals: false,
   },

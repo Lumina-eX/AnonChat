@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { cn } from "@/lib/utils";
-import { highlightText } from "@/lib/highlight-text";
+import { LinkifiedText } from "@/components/linkified-text";
 import { Forward, Pin, Reply } from "lucide-react";
 
 export type Reaction = {
@@ -41,6 +41,8 @@ interface ChatMessageBubbleProps {
   onReply?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
   onForward?: (message: ChatMessage) => void;
+  /** Show a link preview card for the first safe URL. Defaults to true. */
+  enableLinkPreviews?: boolean;
 }
 
 // A lightweight set of emojis for quick reactions
@@ -242,7 +244,7 @@ export function ChatMessageBubble({
           id={`msg-${message.id}-text`}
           className="whitespace-pre-wrap break-words leading-relaxed"
         >
-          {highlightText(message.text, searchQuery)}
+          <LinkifiedText text={message.text} searchQuery={searchQuery} />
         </p>
 
         {isAdmin && onTogglePin && (

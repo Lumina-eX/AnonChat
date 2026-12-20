@@ -109,4 +109,62 @@ describe("ChatMessageBubble Component", () => {
     render(<ChatMessageBubble message={deletedReplyMessage} />);
     expect(screen.getByText("Original message was deleted")).toBeDefined();
   });
+
+  describe("links", () => {
+    it("turns a URL into an external link with noopener noreferrer", () => {
+      render(
+        <ChatMessageBubble
+          message={{ ...baseMessage, text: "see https://example.com/a?x=1&amp;y=2 now" }}
+          enableLinkPreviews={false}
+        />
+      );
+      const link = screen.getByRole("link", { name: /https:\/\/example\.com\/a/ });
+      expect(link.getAttribute("href")).toBe("https://example.com/a?x=1&y=2");
+      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(link.getAttribute("target")).toBe("_blank");
+      expect(link.textContent).toContain("https://example.com/a?x=1&amp;y=2");
+    });
+
+    it("keeps javascript: URLs as plain text", () => {
+      render(
+        <ChatMessageBubble
+          message={{ ...baseMessage, text: "javascript:alert(1)" }}
+          enableLinkPreviews={false}
+        />
+      );
+      expect(screen.getByText("javascript:alert(1)")).toBeDefined();
+      expect(screen.queryByRole("link")).toBeNull();
+    });
+
+    it("highlights search matches inside a link", () => {
+      render(
+        <ChatMessageBubble
+          message={{ ...baseMessage, text: "visit https://example.com/docs" }}
+          searchQuery="docs"
+          enableLinkPreviews={false}
+        />
+      );
+      const link = screen.getByRole("link");
+      const mark = link.querySelector("mark");
+      expect(mark?.textContent).toBe("docs");
+    });
+
+    it("does not request a preview while the message is sending", () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      try {
+        render(
+          <ChatMessageBubble
+            message={{ ...baseMessage, text: "https://example.com/sending", status: "sending" }}
+          />
+        );
+        expect(screen.getByRole("link")).toBeDefined();
+        expect(screen.queryByLabelText(/hide link preview/i)).toBeNull();
+        expect(document.querySelector("[aria-busy]")).toBeNull();
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
 });
