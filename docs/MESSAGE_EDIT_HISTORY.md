@@ -14,6 +14,7 @@ When you edit one of your messages, AnonChat keeps the previous text. You can op
   - `replaced_at`: when it was replaced.
 - **`messages.revision_count`**: how many revisions are stored. The chat uses it to decide whether to offer the history.
 - **A `BEFORE UPDATE` trigger on `messages`** (`capture_message_revision`). When `content` changes, it saves the old text and increases `revision_count` in the same transaction. When `content` does not change, it keeps `revision_count` as it was, so a client cannot fake the counter.
+- **A `BEFORE INSERT` trigger on `messages`** (`reset_message_revision_count`). It starts every new message at `revision_count = 0`, whatever the client sends.
 
 `PUT /api/messages` is unchanged: the trigger covers it and any other edit path.
 
@@ -22,7 +23,7 @@ Messages edited before the migration have no stored versions. The dialog says so
 ## Who can see it
 
 - Only the **author** of a message can read its revisions (RLS `select` policy on `message_revisions`).
-- Nobody can insert, update or delete revisions directly. The trigger is the only writer.
+- Nobody can insert, update, delete or truncate revisions directly: clients only have `SELECT`. The trigger is the only writer.
 - The API also requires the author to still be an active member of the room.
 
 ## API
@@ -64,5 +65,6 @@ A 200 response has `Cache-Control: no-store` and this shape. `revisions` is orde
    ```sql
    select count(*) from public.message_revisions;           -- table exists
    select revision_count from public.messages limit 1;      -- column exists
-   select tgname from pg_trigger where tgname = 'capture_message_revision';
+   select tgname from pg_trigger
+   where tgname in ('capture_message_revision', 'reset_message_revision_count');
    ```

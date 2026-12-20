@@ -23,6 +23,10 @@ beforeAll(async () => {
   await db.exec(`
     create role anon;
     create role authenticated;
+    -- Supabase grants every privilege on new public tables to the API roles;
+    -- the migration has to take away what they must not have.
+    grant usage on schema public to anon, authenticated;
+    alter default privileges in schema public grant all on tables to anon, authenticated;
     create schema auth;
     create function auth.uid() returns uuid language sql stable as $$
       select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
@@ -44,7 +48,8 @@ beforeAll(async () => {
       for update using (auth.uid() = user_id);
     create policy "Users can delete their own messages" on public.messages
       for delete using (auth.uid() = user_id);
-    grant select, update, delete on public.messages to anon, authenticated;
+    create policy "insert own" on public.messages
+      for insert with check (auth.uid() = user_id);
   `)
   await db.exec(migration)
   await db.exec(migration) // must be safe to re-run
@@ -123,6 +128,15 @@ describe("026_message_revisions.sql", () => {
     expect((await revisions()).map((r) => r.version)).toEqual([1])
   })
 
+  it("does not let the client set revision_count when creating a message", async () => {
+    const created = await as(
+      AUTHOR,
+      "insert into public.messages (user_id, room_id, content, revision_count) values ($1, 'room_1', 'new', 7) returning revision_count",
+      [AUTHOR],
+    )
+    expect(created.rows).toEqual([{ revision_count: 0 }])
+  })
+
   it("lets only the author read the revisions", async () => {
     await as(AUTHOR, "update public.messages set content = 'second' where id = $1", [MESSAGE])
 
@@ -147,6 +161,7 @@ describe("026_message_revisions.sql", () => {
       /permission denied/,
     )
     await expect(as(AUTHOR, "delete from public.message_revisions")).rejects.toThrow(/permission denied/)
+    await expect(as(AUTHOR, "truncate public.message_revisions")).rejects.toThrow(/permission denied/)
 
     expect((await revisions()).map((r) => [r.version, r.content])).toEqual([[1, "first"]])
   })

@@ -3,7 +3,8 @@
 -- Keeps every previous text of an edited message. A BEFORE UPDATE trigger on
 -- public.messages stores the old content in public.message_revisions in the
 -- same transaction as the edit, so every edit path (PUT /api/messages or any
--- other update) is covered without changing the API.
+-- other update) is covered without changing the API. A BEFORE INSERT trigger
+-- starts every new message at revision_count = 0.
 --
 -- Only the author of a message can read its revisions. Nobody can write them
 -- directly: the trigger is the only writer. Revisions are deleted with their
@@ -36,6 +37,12 @@ security definer
 set search_path = public
 as $$
 begin
+  -- A new message has no stored versions, whatever the client sends.
+  if tg_op = 'INSERT' then
+    new.revision_count := 0;
+    return new;
+  end if;
+
   if old.content is distinct from new.content then
     insert into public.message_revisions (message_id, version, content, version_created_at)
     values (old.id, old.revision_count + 1, old.content, coalesce(old.edited_at, old.created_at));
@@ -59,6 +66,12 @@ create trigger capture_message_revision
   for each row
   execute function public.capture_message_revision();
 
+drop trigger if exists reset_message_revision_count on public.messages;
+create trigger reset_message_revision_count
+  before insert on public.messages
+  for each row
+  execute function public.capture_message_revision();
+
 alter table public.message_revisions enable row level security;
 
 drop policy if exists "Authors can view their message revisions" on public.message_revisions;
@@ -73,9 +86,12 @@ create policy "Authors can view their message revisions"
     )
   );
 
--- Read-only for clients: no insert, update or delete policies, and no grants.
-grant select on public.message_revisions to authenticated;
+-- Read-only for clients: no insert, update or delete policies. Supabase grants
+-- every privilege on new tables to the API roles (including TRUNCATE, which
+-- RLS does not cover), so take them all away and give back only SELECT.
+revoke all on public.message_revisions from anon, authenticated;
 revoke insert, update, delete on public.message_revisions from anon, authenticated;
+grant select on public.message_revisions to authenticated;
 
 comment on table public.message_revisions is
   'Previous versions of edited messages. Written only by the capture_message_revision trigger; readable by the message author.';
