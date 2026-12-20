@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { logger } from "@/lib/logger";
 import { cleanupExpiredMessages } from "@/lib/ephemeral-cleanup";
 import { cleanupExpiredRetentionMessages } from "@/lib/message-retention";
+import { purgeExpiredInvitationEvents } from "@/lib/groups/invitation-analytics";
 
 // Vercel Cron Route for ephemeral and group-retention message cleanup.
 // Configure in vercel.json:
@@ -31,16 +32,23 @@ export async function GET(request: NextRequest) {
   try {
     logger.info("Vercel cron: Starting ephemeral message cleanup");
 
+    // Runs first and never throws, so message cleanup errors can't delay it.
+    const invitationAnalyticsResult = await purgeExpiredInvitationEvents();
     const result = await cleanupExpiredMessages();
     const retentionResult = await cleanupExpiredRetentionMessages();
 
-    logger.info("Vercel cron: Cleanup completed", { result, retentionResult });
+    logger.info("Vercel cron: Cleanup completed", {
+      result,
+      retentionResult,
+      invitationAnalyticsResult,
+    });
 
     return NextResponse.json({
       success: true,
       message: "Ephemeral message cleanup completed",
       result,
       retentionResult,
+      invitationAnalyticsResult,
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
