@@ -19,6 +19,7 @@ import {
   isTerminalState,
   isActiveState,
   getStateProgress,
+  isUnknownOutcomeState,
 } from "@/lib/blockchain/transaction-state-machine";
 import { TRANSACTION_STATE_LABELS } from "@/types/blockchain";
 
@@ -41,6 +42,8 @@ export interface UseTransactionConfirmationReturn {
   context: TransactionConfirmationContext;
   isActive: boolean;
   isTerminal: boolean;
+  /** True while the network outcome is unresolved and being verified. */
+  isOutcomeUnknown: boolean;
   progress: number;
   stateLabel: string;
   stateDescription: string;
@@ -51,6 +54,10 @@ export interface UseTransactionConfirmationReturn {
   startConfirming: () => void;
   markConfirmed: (ledger: number) => void;
   markFailed: (errorMessage: string, retryable?: boolean) => void;
+  /** Records an ambiguous submission whose outcome is still unknown. */
+  markUnknownOutcome: (opts?: { transactionHash?: string | null; reason?: string }) => void;
+  /** Moves an unknown outcome into on-chain verification. */
+  verifyOutcome: () => void;
   retry: () => Promise<void>;
   reset: () => void;
 }
@@ -138,6 +145,21 @@ export function useTransactionConfirmation(
     [context],
   );
 
+  const markUnknownOutcome = useCallback(
+    (opts?: { transactionHash?: string | null; reason?: string }) => {
+      dispatch({
+        type: "MARK_UNKNOWN_OUTCOME",
+        transactionHash: opts?.transactionHash ?? null,
+        reason: opts?.reason,
+      });
+    },
+    [],
+  );
+
+  const verifyOutcome = useCallback(() => {
+    dispatch({ type: "VERIFY_OUTCOME" });
+  }, []);
+
   const retry = useCallback(async () => {
     if (context.state !== "failed" || !context.retryable) return;
 
@@ -166,19 +188,33 @@ export function useTransactionConfirmation(
             explorerUrl: data.explorerUrl,
           });
           dispatch({ type: "START_CONFIRMING" });
-          dispatch({ type: "CONFIRM", ledger: 0 });
+          if (!data.verificationPending && typeof data.ledger === "number" && data.ledger > 0) {
+            // Only confirm once the on-chain ledger sequence is known.
+            dispatch({ type: "CONFIRM", ledger: data.ledger });
+          }
+        } else if (res.status === 504 || data.outcome === "unknown_outcome") {
+          dispatch({
+            type: "MARK_UNKNOWN_OUTCOME",
+            transactionHash: data.transactionHash ?? context.transactionHash ?? null,
+            reason: data.error ?? "The transaction outcome is being verified.",
+          });
         } else {
           dispatch({
             type: "FAIL",
             errorMessage: data.error ?? "Retry failed. Please try again.",
-            retryable: true,
+            retryEligibility:
+              data.outcome === "unknown_outcome"
+                ? "retry_blocked_unknown_outcome"
+                : (data.retryEligibility as TransactionConfirmationContext["retryEligibility"]) ?? undefined,
           });
         }
       } catch (err: any) {
         dispatch({
           type: "FAIL",
           errorMessage: err?.message ?? "Network error during retry.",
-          retryable: true,
+          // A network error during the retry call leaves the outcome unknown:
+          // block further automatic retries until it is verified.
+          retryEligibility: "retry_blocked_unknown_outcome",
         });
       }
     } else {
@@ -193,6 +229,7 @@ export function useTransactionConfirmation(
 
   const isActive = isActiveState(context.state);
   const isTerminal = isTerminalState(context.state);
+  const isOutcomeUnknown = isUnknownOutcomeState(context.state);
   const progress = getStateProgress(context.state);
   const { label: stateLabel, description: stateDescription } =
     TRANSACTION_STATE_LABELS[context.state];
@@ -201,6 +238,7 @@ export function useTransactionConfirmation(
     context,
     isActive,
     isTerminal,
+    isOutcomeUnknown,
     progress,
     stateLabel,
     stateDescription,
@@ -210,6 +248,8 @@ export function useTransactionConfirmation(
     startConfirming,
     markConfirmed,
     markFailed,
+    markUnknownOutcome,
+    verifyOutcome,
     retry,
     reset,
   };

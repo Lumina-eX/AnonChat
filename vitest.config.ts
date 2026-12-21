@@ -34,6 +34,8 @@ export default defineConfig({
       "tests/group-message-statistics.test.ts",
       "tests/bulk-message-delete.test.ts",
       "tests/stellar-transaction-state-machine.test.ts",
+      "tests/stellar-account-sequence.test.ts",
+      "tests/stellar-transaction-submission-safety.test.ts",
       "tests/stellar-network-config-validation.test.ts",
     ],
     globals: false,
