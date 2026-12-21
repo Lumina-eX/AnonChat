@@ -109,4 +109,87 @@ describe("ChatMessageBubble Component", () => {
     render(<ChatMessageBubble message={deletedReplyMessage} />);
     expect(screen.getByText("Original message was deleted")).toBeDefined();
   });
+
+  it("does not render a selection checkbox outside selection mode", () => {
+    render(<ChatMessageBubble message={baseMessage} onToggleSelect={() => {}} />);
+    expect(screen.queryByRole("checkbox")).toBeNull();
+  });
+
+  it("renders a labelled selection checkbox in selection mode", () => {
+    render(
+      <ChatMessageBubble
+        message={baseMessage}
+        selectionMode
+        onToggleSelect={() => {}}
+      />,
+    );
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Select message from You at 12:00",
+    });
+    expect((checkbox as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("marks selected messages and reports the checked state", () => {
+    render(
+      <ChatMessageBubble
+        message={baseMessage}
+        selectionMode
+        isSelected
+        onToggleSelect={() => {}}
+      />,
+    );
+    const checkbox = screen.getByRole("checkbox", {
+      name: /select message from you at 12:00/i,
+    });
+    expect((checkbox as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole("article").getAttribute("data-selected")).toBe("true");
+  });
+
+  it("toggles selection through the checkbox", () => {
+    const onToggleSelect = vi.fn();
+    render(
+      <ChatMessageBubble
+        message={baseMessage}
+        selectionMode
+        onToggleSelect={onToggleSelect}
+      />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: /select message/i }));
+    expect(onToggleSelect).toHaveBeenCalledWith("msg_123");
+  });
+
+  it("toggles selection by clicking the message bubble in selection mode", () => {
+    const onToggleSelect = vi.fn();
+    render(
+      <ChatMessageBubble
+        message={baseMessage}
+        selectionMode
+        onToggleSelect={onToggleSelect}
+      />,
+    );
+    fireEvent.click(screen.getByText("Hello world reply test"));
+    expect(onToggleSelect).toHaveBeenCalledWith("msg_123");
+  });
+
+  it("disables the checkbox for messages that are still sending", () => {
+    render(
+      <ChatMessageBubble
+        message={{ ...baseMessage, status: "sending" }}
+        selectionMode
+        isSelectable={false}
+        onToggleSelect={() => {}}
+      />,
+    );
+    const checkbox = screen.getByRole("checkbox", {
+      name: /still sending and cannot be selected/i,
+    });
+    expect((checkbox as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("hides per-message hover actions while selecting messages", () => {
+    render(
+      <ChatMessageBubble message={baseMessage} selectionMode onReply={() => {}} />,
+    );
+    expect(screen.queryByRole("toolbar")).toBeNull();
+  });
 });

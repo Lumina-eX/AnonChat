@@ -30,6 +30,7 @@ import ConnectWallet from "@/components/wallet-connector";
 import { RoomActivityPanel } from "@/components/room-activity-panel";
 import MemberPanel from "@/components/MemberPanel";
 import { MessageSearchBar } from "@/components/message-search-bar";
+import { MessageSelectionToolbar } from "@/components/message-selection-toolbar";
 import { GroupVerificationBadge } from "@/components/GroupVerificationBadge";
 import { ChatMessageBubble, type ChatMessage } from "@/components/chat-message-bubble";
 import { cn } from "@/lib/utils";
@@ -60,6 +61,7 @@ import {
   Pin,
   ChevronLeft,
   ChevronRight,
+  ListChecks,
   X,
   ShieldCheck,
   Reply,
@@ -157,6 +159,12 @@ function ChatPageInner() {
   // Message search state
   const [messageSearchOpen, setMessageSearchOpen] = useState(false);
   const [messageSearchQuery, setMessageSearchQuery] = useState("");
+
+  // --- Bulk message selection state ------------------------------------
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const [selectionActionError, setSelectionActionError] = useState<string | null>(null);
 
   const [chats, setChats] = useState<ChatPreview[]>([]);
   const [messagesByChat, setMessagesByChat] = useState<
@@ -901,6 +909,16 @@ function ChatPageInner() {
       if (event.key === "Escape") {
         // The forward dialog (Radix) handles its own Escape.
         if (forwardMessageId) return;
+        if (selectionMode) {
+          // Leave bulk-selection mode first; a second press then resumes the
+          // usual Escape behaviour.
+          if (selectedMessageIds.length > 0) {
+            setSelectedMessageIds([]);
+          } else {
+            setSelectionMode(false);
+          }
+          return;
+        }
         if (replyingToMessage) {
           setReplyingToMessage(null);
         } else if (roomMembersOpen) {
@@ -913,7 +931,7 @@ function ChatPageInner() {
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [forwardMessageId, roomMembersOpen, mobileSidebarOpen, replyingToMessage]);
+  }, [forwardMessageId, roomMembersOpen, mobileSidebarOpen, replyingToMessage, selectionMode, selectedMessageIds]);
 
   const handleForwardMessage = useCallback((message: ChatMessage) => {
     setForwardMessageId(message.id);
@@ -969,6 +987,185 @@ function ChatPageInner() {
   );
 
   const messages = selectedChat ? messagesByChat[selectedChat.id] || [] : [];
+
+  // --- Bulk selection helpers ------------------------------------------
+  // Only messages owned by the current user, already persisted on the
+  // backend, may be bulk-deleted; anything else stays protected.
+  const isMessageDeletable = useCallback((message: ChatMessage) => {
+    return (
+      message.author === "me" &&
+      message.status !== "sending" &&
+      !message.id.startsWith("temp_")
+    );
+  }, []);
+
+  const selectedMessageIdsInRoom = useMemo(() => {
+    if (!selectionMode || selectedMessageIds.length === 0) return [];
+    const selected = new Set(selectedMessageIds);
+    // Filter against the loaded room history so ids belonging to other
+    // conversations (or messages that disappeared) never count as selected.
+    return messages.filter((message) => selected.has(message.id)).map((m) => m.id);
+  }, [selectionMode, selectedMessageIds, messages]);
+
+  const selectedMessages = useMemo(
+    () =>
+      selectedMessageIdsInRoom.map((id) => messages.find((m) => m.id === id)).filter(
+        (m): m is ChatMessage => Boolean(m),
+      ),
+    [selectedMessageIdsInRoom, messages],
+  );
+
+  const deletableSelectedCount = useMemo(
+    () => selectedMessages.filter((message) => isMessageDeletable(message)).length,
+    [selectedMessages, isMessageDeletable],
+  );
+
+  const toggleMessageSelection = useCallback((messageId: string) => {
+    setSelectionActionError(null);
+    setSelectedMessageIds((prev) =>
+      prev.includes(messageId)
+        ? prev.filter((id) => id !== messageId)
+        : [...prev, messageId],
+    );
+  }, []);
+
+  const exitSelectionMode = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedMessageIds([]);
+    setSelectionActionError(null);
+  }, []);
+
+  const clearMessageSelection = useCallback(() => {
+    setSelectedMessageIds([]);
+    setSelectionActionError(null);
+  }, []);
+
+  const toggleSelectionMode = useCallback(() => {
+    setSelectionMode((prev) => {
+      if (prev) {
+        setSelectedMessageIds([]);
+        setSelectionActionError(null);
+      }
+      return !prev;
+    });
+  }, []);
+
+  const handleCopySelectedMessages = useCallback(async () => {
+    if (selectedMessages.length === 0) return;
+    const payload = selectedMessages
+      .map((message) => message.text)
+      .filter((text) => text.length > 0)
+      .join("\n\n");
+
+    if (!payload) {
+      setSelectionActionError("The selected messages have no text to copy.");
+      return;
+    }
+
+    try {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(payload);
+      setSelectionActionError(null);
+      toast.success(`Copied ${selectedMessages.length} message${selectedMessages.length === 1 ? "" : "s"}`);
+      announce(`Copied ${selectedMessages.length} message${selectedMessages.length === 1 ? "" : "s"}`);
+    } catch {
+      setSelectionActionError(
+        "Couldn't copy the selected messages. Your browser may have blocked clipboard access.",
+      );
+      toast.error("Couldn't copy the selected messages");
+      handleAppError(new Error("clipboard"), "COPY_MESSAGES");
+    }
+  }, [selectedMessages, announce]);
+
+  const handleDeleteSelectedMessages = useCallback(async () => {
+    const deletableIds = selectedMessages
+      .filter((message) => isMessageDeletable(message))
+      .map((message) => message.id);
+
+    if (deletableIds.length === 0 || !selectedChatId) return;
+
+    setIsBulkDeleting(true);
+    setSelectionActionError(null);
+
+    try {
+      const response = await fetch("/api/messages", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: deletableIds }),
+      });
+
+      const data = await response.json().catch(() => null);
+
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.error || "Failed to delete messages");
+      }
+
+      const deletedIds: string[] = Array.isArray(data.deleted_ids) ? data.deleted_ids : [];
+      const skippedCount =
+        typeof data.skipped_count === "number" ? data.skipped_count : deletableIds.length - deletedIds.length;
+
+      if (deletedIds.length > 0) {
+        setMessagesByChat((prev) => ({
+          ...prev,
+          [selectedChatId]: (prev[selectedChatId] || []).filter(
+            (message) => !deletedIds.includes(message.id),
+          ),
+        }));
+
+        // Deleted messages can no longer be pinned; drop them from the room's
+        // pinned list so the pinned banner stays truthful.
+        setPinnedIdsByChat((prev) => {
+          const remaining = (prev[selectedChatId] || []).filter(
+            (id) => !deletedIds.includes(id),
+          );
+          try {
+            localStorage.setItem(
+              `anonchat_pinned_${selectedChatId}`,
+              JSON.stringify(remaining),
+            );
+          } catch {
+            // Ignore localStorage write errors
+          }
+          return { ...prev, [selectedChatId]: remaining };
+        });
+
+        setSelectedMessageIds((prev) => prev.filter((id) => !deletedIds.includes(id)));
+        toast.success(
+          `Deleted ${deletedIds.length} message${deletedIds.length === 1 ? "" : "s"}`,
+        );
+        announce(
+          `Deleted ${deletedIds.length} message${deletedIds.length === 1 ? "" : "s"}`,
+        );
+      }
+
+      if (skippedCount > 0 || deletedIds.length === 0) {
+        // The backend refused some/all ids (not owned by the user, or already
+        // removed). Keep them selected and visible, and explain why.
+        setSelectedMessageIds((prev) =>
+          prev.filter((id) => !deletedIds.includes(id)),
+        );
+        setSelectionActionError(
+          skippedCount > 0
+            ? `${skippedCount} message${skippedCount === 1 ? "" : "s"} could not be deleted because ${
+                skippedCount === 1 ? "it is" : "they are"
+              } not owned by you or no longer available.`
+            : "The selected messages could not be deleted. They may have already been removed.",
+        );
+        toast.error("Some messages could not be deleted");
+      }
+    } catch (error) {
+      handleAppError(error, "DELETE_MESSAGES");
+      setSelectionActionError(
+        "The selected messages could not be deleted. Please try again.",
+      );
+      toast.error("Failed to delete the selected messages");
+    } finally {
+      setIsBulkDeleting(false);
+    }
+  }, [selectedMessages, selectedChatId, isMessageDeletable, announce]);
+
 
   // Filter messages by search query (client-side, over loaded messages)
   const filteredMessages = useMemo(() => {
@@ -1027,6 +1224,12 @@ function ChatPageInner() {
   useEffect(() => {
     setMessageSearchQuery("");
     setMessageSearchOpen(false);
+    // Selection belongs to a single conversation: leaving or switching the
+    // group clears it so ids never leak across rooms.
+    setSelectedMessageIds([]);
+    setSelectionMode(false);
+    setSelectionActionError(null);
+    setIsBulkDeleting(false);
   }, [selectedChatId]);
 
   const composerDescribedBy = [
@@ -1363,6 +1566,31 @@ function ChatPageInner() {
                         </button>
 
                         <button
+                          type="button"
+                          onClick={toggleSelectionMode}
+                          aria-pressed={selectionMode}
+                          aria-label={
+                            selectionMode
+                              ? "Exit message selection mode"
+                              : "Select messages for bulk actions"
+                          }
+                          title={
+                            selectionMode
+                              ? "Exit message selection mode"
+                              : "Select messages for bulk actions"
+                          }
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs transition-colors",
+                            selectionMode
+                              ? "border-primary/50 bg-primary/10 text-primary font-medium"
+                              : "border-border/80 text-muted-foreground hover:text-foreground hover:bg-muted/40"
+                          )}
+                        >
+                          <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
+                          {selectionMode ? "Done" : "Select"}
+                        </button>
+
+                        <button
                           ref={messageSearchButtonRef}
                           type="button"
                           onClick={() =>
@@ -1500,6 +1728,30 @@ function ChatPageInner() {
                     resultCount={filteredMessages.length}
                   />
 
+                  {/* Bulk-action toolbar — only while selecting, with at least
+                      one message picked. */}
+                  {selectionMode && selectedMessageIdsInRoom.length > 0 && (
+                    <MessageSelectionToolbar
+                      selectedCount={selectedMessageIdsInRoom.length}
+                      deletableCount={deletableSelectedCount}
+                      isDeleting={isBulkDeleting}
+                      error={selectionActionError}
+                      onCopySelected={() => void handleCopySelectedMessages()}
+                      onClearSelection={clearMessageSelection}
+                      onExitSelectionMode={exitSelectionMode}
+                      onDeleteSelected={() => void handleDeleteSelectedMessages()}
+                    />
+                  )}
+
+                  {selectionMode && selectedMessageIdsInRoom.length === 0 && (
+                    <p
+                      role="status"
+                      className="border-b border-border/70 bg-muted/40 px-4 sm:px-5 py-2 text-xs text-muted-foreground"
+                    >
+                      Select messages below to copy them or delete the ones you sent.
+                    </p>
+                  )}
+
                   <div className="px-4 sm:px-5 pt-3">
                     <RoomActivityPanel roomId={selectedChatId} />
                   </div>
@@ -1613,6 +1865,10 @@ function ChatPageInner() {
                                   onReply={handleReplyToMessage}
                                   onJumpToMessage={handleScrollToMessage}
                                   onForward={handleForwardMessage}
+                                  selectionMode={selectionMode}
+                                  isSelected={selectedMessageIds.includes(message.id)}
+                                  isSelectable={message.status !== "sending"}
+                                  onToggleSelect={toggleMessageSelection}
                                 />
                               </div>
                             </ContextMenu.Trigger>

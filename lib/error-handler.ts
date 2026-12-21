@@ -3,7 +3,14 @@ import { toast } from "react-hot-toast";
 /**
  * Valid error contexts to ensure consistent categorization across the app.
  */
-export type ErrorContext = "WALLET_CONNECT" | "SEND_MESSAGE" | "NETWORK" | "NETWORK_MISMATCH" | "SESSION_EXPIRED";
+export type ErrorContext =
+  | "WALLET_CONNECT"
+  | "SEND_MESSAGE"
+  | "COPY_MESSAGES"
+  | "DELETE_MESSAGES"
+  | "NETWORK"
+  | "NETWORK_MISMATCH"
+  | "SESSION_EXPIRED";
 
 /**
  * Global error handler that logs technical details for developers
@@ -23,6 +30,12 @@ export const handleAppError = (error: any, context: ErrorContext) => {
     case "SEND_MESSAGE":
       userFriendlyMessage =
         "Message send failed. Please check your connection.";
+      break;
+    case "COPY_MESSAGES":
+      userFriendlyMessage = "Could not copy the messages. Please try again.";
+      break;
+    case "DELETE_MESSAGES":
+      userFriendlyMessage = "Could not delete the messages. Please try again.";
       break;
     case "NETWORK":
       userFriendlyMessage =

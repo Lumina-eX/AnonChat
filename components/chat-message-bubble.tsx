@@ -41,6 +41,14 @@ interface ChatMessageBubbleProps {
   onReply?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
   onForward?: (message: ChatMessage) => void;
+  /** Bulk-selection mode: renders a checkbox next to the bubble. */
+  selectionMode?: boolean;
+  /** Whether this message is currently part of the bulk selection. */
+  isSelected?: boolean;
+  /** Messages still being sent cannot join a bulk selection. */
+  isSelectable?: boolean;
+  /** Toggles this message in the bulk selection. */
+  onToggleSelect?: (messageId: string) => void;
 }
 
 // A lightweight set of emojis for quick reactions
@@ -75,6 +83,10 @@ export function ChatMessageBubble({
   onReply,
   onJumpToMessage,
   onForward,
+  selectionMode = false,
+  isSelected = false,
+  isSelectable = true,
+  onToggleSelect,
 }: ChatMessageBubbleProps) {
   const isMe = message.author === "me";
   const [showPicker, setShowPicker] = useState(false);
@@ -96,11 +108,43 @@ export function ChatMessageBubble({
       role="article"
       aria-labelledby={`msg-${message.id}-sender msg-${message.id}-text`}
       className={cn(
-        "group relative flex flex-col max-w-[85%] sm:max-w-[72%] rounded-2xl transition-all duration-300",
-        isMe ? "items-end ml-auto" : "items-start mr-auto"
+        "group relative flex max-w-[85%] sm:max-w-[72%] rounded-2xl transition-all duration-300",
+        selectionMode
+          ? cn("items-start gap-2 sm:gap-3", isMe ? "flex-row-reverse ml-auto" : "flex-row")
+          : "flex-col",
+        !selectionMode && (isMe ? "items-end ml-auto" : "items-start mr-auto"),
+        selectionMode && "max-w-full sm:max-w-[85%]",
+        isSelected && "ring-2 ring-primary rounded-3xl p-1.5 bg-primary/5"
       )}
+      data-selected={selectionMode ? (isSelected ? "true" : "false") : undefined}
     >
+      {/* Bulk-selection checkbox — rendered first so it precedes the bubble
+          in DOM and reading order. */}
+      {selectionMode && (
+        <input
+          type="checkbox"
+          checked={isSelected}
+          disabled={!isSelectable}
+          onChange={() => onToggleSelect?.(message.id)}
+          aria-label={
+            isSelectable
+              ? `Select message from ${senderLabel} at ${message.time}`
+              : `Message from ${senderLabel} is still sending and cannot be selected`
+          }
+          aria-invalid={false}
+          className={cn(
+            "mt-2 h-4 w-4 shrink-0 cursor-pointer rounded border-muted-foreground/60 bg-background text-primary",
+            "accent-primary focus:ring-2 focus:ring-primary/40 focus:ring-offset-0",
+            !isSelectable && "cursor-not-allowed opacity-50"
+          )}
+        />
+      )}
+
+      {/* Bubble + its metadata grouped so the selection checkbox sits beside
+          the whole message, not between the bubble and its timestamp. */}
+      <div className={cn("flex flex-col min-w-0", isMe ? "items-end" : "items-start")}>
       {/* Message Actions (Hover / Focus effect) */}
+      {!selectionMode && (
       <div
         role="toolbar"
         aria-label={`Actions for message from ${senderLabel}`}
@@ -150,16 +194,25 @@ export function ChatMessageBubble({
           </button>
         )}
       </div>
+      )}
 
       {/* Message Bubble */}
       <div
+        onClick={(event) => {
+          // In selection mode the whole bubble acts as a large tap/click target
+          // for toggling selection; inner controls stop propagation already.
+          if (!selectionMode) return;
+          event.preventDefault();
+          if (isSelectable) onToggleSelect?.(message.id);
+        }}
         className={cn(
           "rounded-2xl px-4 py-2.5 shadow-sm text-sm relative transition-all duration-300",
           isMe
             ? "bg-primary text-primary-foreground rounded-br-sm"
             : "bg-card border border-border/70 rounded-bl-sm",
           isHighlighted && "ring-2 ring-primary bg-primary/20 scale-[1.02]",
-          isPinned && "border-primary/50 shadow-md"
+          isPinned && "border-primary/50 shadow-md",
+          isSelected && "border-primary/70 ring-1 ring-primary/40"
         )}
       >
         <span id={`msg-${message.id}-sender`} className="sr-only">
@@ -301,6 +354,7 @@ export function ChatMessageBubble({
             <span className="sr-only">{STATUS_LABELS[message.status]}</span>
           </>
         )}
+      </div>
       </div>
     </div>
   );
