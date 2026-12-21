@@ -6,6 +6,7 @@ import {
   isValidTransition,
   isTerminalState,
   isActiveState,
+  isUnknownOutcomeState,
   getStateProgress,
 } from "@/lib/blockchain/transaction-state-machine";
 import type {
@@ -77,11 +78,20 @@ describe("isValidTransition", () => {
     expect(isValidTransition("failed", "preparing")).toBe(true);
   });
 
+  it("routes ambiguous submissions into unknown_outcome and back into verification", () => {
+    expect(isValidTransition("submitted", "unknown_outcome")).toBe(true);
+    expect(isValidTransition("confirming", "unknown_outcome")).toBe(true);
+    expect(isValidTransition("unknown_outcome", "confirming")).toBe(true);
+    expect(isValidTransition("unknown_outcome", "failed")).toBe(true);
+  });
+
   it("rejects invalid transitions", () => {
     expect(isValidTransition("confirmed", "preparing")).toBe(false);
     expect(isValidTransition("confirmed", "failed")).toBe(false);
     expect(isValidTransition("preparing", "confirmed")).toBe(false);
     expect(isValidTransition("submitted", "awaiting_wallet")).toBe(false);
+    expect(isValidTransition("unknown_outcome", "preparing")).toBe(false);
+    expect(isValidTransition("unknown_outcome", "submitted")).toBe(false);
   });
 });
 
@@ -131,6 +141,59 @@ describe("transactionReducer — happy path", () => {
     expect(ctx.transactionHash).toBeNull();
     expect(ctx.ledger).toBeNull();
     expect(ctx.retryCount).toBe(0);
+    expect(ctx.retryEligibility).toBe("retry_blocked_non_retryable");
+  });
+
+  it("tracks unknown outcomes and only resolves them through verification", () => {
+    let ctx = makeContext({ state: "submitted", transactionHash: "hash" });
+    ctx = transactionReducer(ctx, {
+      type: "MARK_UNKNOWN_OUTCOME",
+      transactionHash: "hash",
+      reason: "Timed out waiting for Horizon",
+    });
+    expect(ctx.state).toBe("unknown_outcome");
+    expect(ctx.errorMessage).toBe("Timed out waiting for Horizon");
+    expect(ctx.retryable).toBe(false);
+    expect(ctx.retryEligibility).toBe("retry_blocked_unknown_outcome");
+
+    ctx = transactionReducer(ctx, { type: "VERIFY_OUTCOME" });
+    expect(ctx.state).toBe("confirming");
+    expect(ctx.errorMessage).toBeNull();
+
+    ctx = transactionReducer(ctx, { type: "CONFIRM", ledger: 77 });
+    expect(ctx.state).toBe("confirmed");
+    expect(ctx.ledger).toBe(77);
+  });
+
+  it("blocks retries while the outcome is unknown", () => {
+    const ctx = makeContext({
+      state: "unknown_outcome",
+      retryEligibility: "retry_blocked_unknown_outcome",
+      retryable: false,
+    });
+    expect(() => transactionReducer(ctx, { type: "RETRY" })).toThrow(/Verify the transaction outcome/);
+  });
+
+  it("derives retry guidance from FAIL inputs", () => {
+    let ctx = makeContext({ state: "submitted" });
+    ctx = transactionReducer(ctx, {
+      type: "FAIL",
+      errorMessage: "Sequence conflict",
+      retryEligibility: "retry_blocked_sequence_refresh_required",
+    });
+    expect(ctx.retryable).toBe(false);
+    expect(ctx.retryEligibility).toBe("retry_blocked_sequence_refresh_required");
+    expect(() => transactionReducer(ctx, { type: "RETRY" })).toThrow(/Refresh the account sequence/);
+
+    ctx = makeContext({ state: "submitted" });
+    ctx = transactionReducer(ctx, {
+      type: "FAIL",
+      errorMessage: "Rate limited",
+      retryEligibility: "retry_eligible",
+    });
+    ctx = transactionReducer(ctx, { type: "RETRY" });
+    expect(ctx.state).toBe("preparing");
+    expect(ctx.retryCount).toBe(1);
   });
 });
 
@@ -143,6 +206,7 @@ describe("transactionReducer — failure and retry", () => {
       "awaiting_wallet",
       "submitted",
       "confirming",
+      "unknown_outcome",
     ];
     for (const state of activeStates) {
       let ctx = makeContext({ state, retryCount: 0, maxRetries: 3 });
@@ -249,6 +313,7 @@ describe("isTerminalState", () => {
       "awaiting_wallet",
       "submitted",
       "confirming",
+      "unknown_outcome",
     ];
     for (const s of active) {
       expect(isTerminalState(s)).toBe(false);
@@ -262,11 +327,14 @@ describe("isActiveState", () => {
     expect(isActiveState("awaiting_wallet")).toBe(true);
     expect(isActiveState("submitted")).toBe(true);
     expect(isActiveState("confirming")).toBe(true);
+    expect(isActiveState("unknown_outcome")).toBe(true);
+    expect(isUnknownOutcomeState("unknown_outcome")).toBe(true);
   });
 
   it("returns false for terminal states", () => {
     expect(isActiveState("confirmed")).toBe(false);
     expect(isActiveState("failed")).toBe(false);
+    expect(isUnknownOutcomeState("failed")).toBe(false);
   });
 });
 
@@ -275,12 +343,14 @@ describe("getStateProgress", () => {
     const preparing = getStateProgress("preparing");
     const awaiting = getStateProgress("awaiting_wallet");
     const submitted = getStateProgress("submitted");
+    const unknown = getStateProgress("unknown_outcome");
     const confirming = getStateProgress("confirming");
     const confirmed = getStateProgress("confirmed");
 
     expect(preparing).toBeLessThan(awaiting);
     expect(awaiting).toBeLessThan(submitted);
-    expect(submitted).toBeLessThan(confirming);
+    expect(submitted).toBeLessThan(unknown);
+    expect(unknown).toBeLessThan(confirming);
     expect(confirming).toBeLessThan(confirmed);
     expect(confirmed).toBe(100);
   });

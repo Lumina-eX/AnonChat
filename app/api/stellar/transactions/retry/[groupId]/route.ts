@@ -95,6 +95,22 @@ export async function POST(
 
     const result = await retryFailedAttempt(supabase as any, attemptId);
 
+    if (result.outcome === "unknown_outcome") {
+      // The previous submission's outcome is unresolved: report it distinctly
+      // so clients do not treat this as a definitive failure (or success).
+      return NextResponse.json(
+        {
+          success: false,
+          outcome: "unknown_outcome",
+          requiresOutcomeVerification: true,
+          transactionHash: result.transactionHash ?? null,
+          error: result.error,
+          attemptId: result.attemptId,
+        },
+        { status: 409 },
+      );
+    }
+
     if (result.success && result.transactionHash) {
       // Update the room record if this was a metadata hash submission
       const { data: attempt } = await supabase
@@ -128,6 +144,8 @@ export async function POST(
     return NextResponse.json(
       {
         success: false,
+        outcome: result.outcome ?? "failed",
+        retryEligibility: result.retryEligibility ?? "retry_blocked_non_retryable",
         error: result.error || "Transaction retry failed",
         attemptId: result.attemptId,
       },

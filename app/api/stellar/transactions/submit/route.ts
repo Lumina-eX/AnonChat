@@ -138,12 +138,44 @@ export async function POST(request: NextRequest) {
     }
 
     if (!submissionResult.success || !submissionResult.transactionHash) {
+      const outcome = submissionResult.outcome ?? "failed";
+
+      if (outcome === "unknown_outcome") {
+        // Ambiguous network answer: do not report success or a definitive
+        // failure. Surface the hash so the client can poll for verification.
+        ({ context: ctx } = applyAction(
+          ctx,
+          {
+            type: "MARK_UNKNOWN_OUTCOME",
+            transactionHash: submissionResult.transactionHash ?? null,
+            reason:
+              submissionResult.error ??
+              "The transaction outcome could not be determined and is being verified.",
+          },
+          correlationId,
+        ));
+
+        return NextResponse.json(
+          {
+            success: false,
+            outcome: "unknown_outcome",
+            requiresOutcomeVerification: true,
+            transactionHash: submissionResult.transactionHash ?? null,
+            error:
+              submissionResult.error ??
+              "The network did not confirm whether the transaction was applied. Its outcome is being verified.",
+            context: ctx,
+          },
+          { status: 504 },
+        );
+      }
+
       ({ context: ctx } = applyAction(
         ctx,
         {
           type: "FAIL",
           errorMessage: submissionResult.error ?? "Transaction submission failed.",
-          retryable: true,
+          retryEligibility: submissionResult.retryEligibility ?? undefined,
         },
         correlationId,
       ));
@@ -151,7 +183,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           success: false,
+          outcome,
           error: submissionResult.error,
+          retryEligibility: submissionResult.retryEligibility ?? null,
           context: ctx,
         },
         { status: 422 },
@@ -201,26 +235,45 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Submission succeeded but verification pending (common on testnet under load)
-    // Return submitted state — client can poll for confirmation
-    ({ context: ctx } = applyAction(
-      ctx,
-      {
-        type: "CONFIRM",
-        ledger: 0, // ledger unknown, transaction is on-chain but confirmation pending
-      },
-      correlationId,
-    ));
+    if (verification.status === "failed") {
+      // The transaction reached the ledger but failed: report failure instead
+      // of success, and block retries of the same payload signature.
+      ({ context: ctx } = applyAction(
+        ctx,
+        {
+          type: "FAIL",
+          errorMessage:
+            verification.error ?? "The transaction was included in the ledger but failed.",
+          retryEligibility: "retry_blocked_non_retryable",
+        },
+        correlationId,
+      ));
 
+      return NextResponse.json(
+        {
+          success: false,
+          outcome: "failed",
+          error:
+            verification.error ?? "The transaction was included in the ledger but failed.",
+          context: ctx,
+        },
+        { status: 422 },
+      );
+    }
+
+    // Submission succeeded but verification pending (common on testnet under
+    // load). Keep the flow in `confirming`: success is only reported once the
+    // outcome is verified on-chain, and the client can poll verification.
     return NextResponse.json({
       success: true,
-      context: ctx,
+      outcome: "submitted",
+      verificationPending: true,
       transactionHash: submissionResult.transactionHash,
       explorerUrl,
       ledger: verification.ledger,
       feeCharged: submissionResult.feeCharged,
       isDuplicate: submissionResult.isDuplicate ?? false,
-      verificationPending: !verification.verified,
+      context: ctx,
     });
   } catch (error: any) {
     logBlockchainOperation(

@@ -10,6 +10,7 @@ import { getRoomTTL } from "@/lib/ephemeral-cleanup"
 import { type NextRequest, NextResponse } from "next/server"
 import { validateMessage, ValidationErrorType } from "@/lib/middleware/message-validation"
 import { insertMessageIdempotent } from "@/lib/messages/idempotency"
+import { isMessageRowLive, MAX_BULK_DELETE_IDS } from "@/lib/messages/bulk-delete"
 
 export async function GET(request: NextRequest) {
   try {
@@ -211,6 +212,103 @@ export async function PUT(request: NextRequest) {
   } catch (error) {
     console.error("[v0] PUT /api/messages error:", error)
     return NextResponse.json({ error: "Failed to edit message" }, { status: 500 })
+  }
+}
+
+/**
+ * DELETE /api/messages — bulk delete messages owned by the caller.
+ *
+ * Body: { ids: string[] }
+ *
+ * Only messages authored by the authenticated user are removed. Ids the
+ * caller does not own (or that no longer exist / already expired) are skipped
+ * and reported back so the client can keep them visible and protected.
+ */
+export async function DELETE(request: NextRequest) {
+  try {
+    const supabase = await createClient()
+
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+    }
+
+    const body = await request.json().catch(() => null)
+    const ids = body?.ids
+
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return NextResponse.json(
+        { error: "ids must be a non-empty array of message ids" },
+        { status: 400 },
+      )
+    }
+
+    const uniqueIds = Array.from(new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0)))
+
+    if (uniqueIds.length === 0) {
+      return NextResponse.json({ error: "ids must contain at least one valid message id" }, { status: 400 })
+    }
+
+    if (uniqueIds.length > MAX_BULK_DELETE_IDS) {
+      return NextResponse.json(
+        {
+          error: `Too many message ids. Bulk deletion accepts at most ${MAX_BULK_DELETE_IDS} messages per request.`,
+          code: "TOO_MANY_IDS",
+          limit: MAX_BULK_DELETE_IDS,
+        },
+        { status: 400 },
+      )
+    }
+
+    const { data: rows, error: fetchErr } = await supabase
+      .from("messages")
+      .select("id, user_id, expires_at, retention_expires_at")
+      .in("id", uniqueIds)
+
+    if (fetchErr) throw fetchErr
+
+    const deletableIds = (rows || [])
+      .filter((row: { user_id?: string | null }) => row.user_id === user.id)
+      .filter((row: { expires_at?: string | null; retention_expires_at?: string | null }) => isMessageRowLive(row))
+      .map((row: { id: string }) => row.id)
+
+    const skippedIds = uniqueIds.filter((id) => !deletableIds.includes(id))
+
+    if (deletableIds.length === 0) {
+      return NextResponse.json(
+        {
+          success: true,
+          deleted_ids: [],
+          skipped_ids: skippedIds,
+          deleted_count: 0,
+          skipped_count: skippedIds.length,
+        },
+        { status: 200 },
+      )
+    }
+
+    const { error: deleteErr } = await supabase
+      .from("messages")
+      .delete()
+      .in("id", deletableIds)
+
+    if (deleteErr) throw deleteErr
+
+    return NextResponse.json(
+      {
+        success: true,
+        deleted_ids: deletableIds,
+        skipped_ids: skippedIds,
+        deleted_count: deletableIds.length,
+        skipped_count: skippedIds.length,
+      },
+      { status: 200 },
+    )
+  } catch (error) {
+    console.error("[v0] DELETE /api/messages error:", error)
+    return NextResponse.json({ error: "Failed to delete messages" }, { status: 500 })
   }
 }
 

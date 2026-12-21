@@ -19,7 +19,39 @@ export interface StellarTransactionResult {
   /** The audit memo embedded in the Stellar transaction. */
   auditMemo?: string;
   error?: string;
+  /**
+   * Final lifecycle status of the submission attempt. `unknown_outcome`
+   * means the network never gave a definitive answer (e.g. timeout after the
+   * request may have reached Horizon); callers must treat it as neither
+   * success nor failure until the outcome is verified on-chain.
+   */
+  outcome?: StellarSubmissionOutcome;
+  /** Whether the outcome was verified on-chain (or by an accepted Horizon response). */
+  verified?: boolean;
+  /** Set when the outcome still needs an on-chain verification pass. */
+  requiresOutcomeVerification?: boolean;
+  /** Machine-readable retry guidance derived from the failure. */
+  retryEligibility?: TransactionRetryEligibility;
+  /** Classified failure kind (sequence conflict, ambiguous network, …). */
+  failureKind?: SubmissionFailureKind;
 }
+
+export type StellarSubmissionOutcome = "confirmed" | "failed" | "unknown_outcome";
+
+export type TransactionRetryEligibility =
+  | "retry_eligible"
+  | "retry_blocked_unknown_outcome"
+  | "retry_blocked_sequence_refresh_required"
+  | "retry_blocked_max_attempts"
+  | "retry_blocked_non_retryable";
+
+export type SubmissionFailureKind =
+  | "sequence_conflict"
+  | "ambiguous_network"
+  | "retryable_network"
+  | "rejected"
+  | "unknown_error";
+
 
 export type AuditEventType =
   | "group_created"
@@ -243,6 +275,7 @@ export type TransactionConfirmationState =
   | "awaiting_wallet"
   | "submitted"
   | "confirming"
+  | "unknown_outcome"
   | "confirmed"
   | "failed";
 
@@ -267,6 +300,11 @@ export const TRANSACTION_STATE_LABELS: Record<
     label: "Confirming",
     description: "Awaiting confirmation from the network…",
   },
+  unknown_outcome: {
+    label: "Outcome Unknown",
+    description:
+      "The network did not confirm whether the transaction was applied. Verifying before retrying…",
+  },
   confirmed: {
     label: "Confirmed",
     description: "Transaction successfully included in the ledger.",
@@ -284,8 +322,11 @@ export const VALID_STATE_TRANSITIONS: Record<
 > = {
   preparing: ["awaiting_wallet", "failed"],
   awaiting_wallet: ["submitted", "failed"],
-  submitted: ["confirming", "failed"],
-  confirming: ["confirmed", "failed"],
+  // Ambiguous network answers land in unknown_outcome instead of "failed" so
+  // nothing reports failure (or success) before the outcome is verified.
+  submitted: ["confirming", "unknown_outcome", "failed"],
+  confirming: ["confirmed", "unknown_outcome", "failed"],
+  unknown_outcome: ["confirming", "failed"],
   confirmed: [],
   failed: ["preparing"], // allows retry from failed state
 };
@@ -307,6 +348,12 @@ export interface TransactionConfirmationContext {
   errorMessage?: string | null;
   /** Whether the transaction can be retried */
   retryable: boolean;
+  /**
+   * Machine-readable retry guidance. Retries are only allowed when this is
+   * `retry_eligible`; unknown outcomes must be verified on-chain first and
+   * sequence conflicts require a fresh account sequence before rebuilding.
+   */
+  retryEligibility: TransactionRetryEligibility;
   /** Number of retry attempts made */
   retryCount: number;
   /** Maximum allowed retries */
@@ -331,7 +378,18 @@ export type TransactionConfirmationAction =
   | { type: "SUBMIT"; transactionHash: string; feeCharged?: string; explorerUrl?: string }
   | { type: "START_CONFIRMING" }
   | { type: "CONFIRM"; ledger: number }
-  | { type: "FAIL"; errorMessage: string; retryable?: boolean }
+  | {
+      type: "MARK_UNKNOWN_OUTCOME";
+      transactionHash?: string | null;
+      reason?: string;
+    }
+  | { type: "VERIFY_OUTCOME" }
+  | {
+      type: "FAIL";
+      errorMessage: string;
+      retryable?: boolean;
+      retryEligibility?: TransactionRetryEligibility;
+    }
   | { type: "RETRY" }
   | { type: "RESET" };
 

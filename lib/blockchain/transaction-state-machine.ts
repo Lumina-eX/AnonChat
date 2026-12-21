@@ -51,6 +51,7 @@ export function createTransactionContext(
     explorerUrl: null,
     errorMessage: null,
     retryable: false,
+    retryEligibility: "retry_blocked_non_retryable",
     retryCount: 0,
     maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
     startedAt: now,
@@ -84,6 +85,7 @@ export function transactionReducer(
         state: "preparing",
         errorMessage: null,
         retryable: false,
+        retryEligibility: "retry_blocked_non_retryable",
         updatedAt: now,
       };
     }
@@ -133,6 +135,41 @@ export function transactionReducer(
         state: "confirmed",
         ledger: action.ledger,
         errorMessage: null,
+        retryable: false,
+        retryEligibility: "retry_blocked_non_retryable",
+        updatedAt: now,
+      };
+    }
+
+    case "MARK_UNKNOWN_OUTCOME": {
+      if (!isValidTransition(context.state, "unknown_outcome")) {
+        throw new Error(
+          `Invalid transition: ${context.state} → unknown_outcome via MARK_UNKNOWN_OUTCOME`,
+        );
+      }
+      return {
+        ...context,
+        state: "unknown_outcome",
+        transactionHash: action.transactionHash ?? context.transactionHash,
+        errorMessage: action.reason ?? null,
+        retryable: false,
+        // Retrying an unknown outcome could double-apply the transaction;
+        // the outcome must be verified on-chain first (VERIFY_OUTCOME).
+        retryEligibility: "retry_blocked_unknown_outcome",
+        updatedAt: now,
+      };
+    }
+
+    case "VERIFY_OUTCOME": {
+      if (!isValidTransition(context.state, "confirming")) {
+        throw new Error(
+          `Invalid transition: ${context.state} → confirming via VERIFY_OUTCOME`,
+        );
+      }
+      return {
+        ...context,
+        state: "confirming",
+        errorMessage: null,
         updatedAt: now,
       };
     }
@@ -143,30 +180,48 @@ export function transactionReducer(
           `Invalid transition: ${context.state} → failed via FAIL`,
         );
       }
-      const canRetry =
-        (action.retryable ?? true) &&
+      const withinBudget =
         context.retryCount < context.maxRetries;
+      const eligibility: TransactionConfirmationContext["retryEligibility"] =
+        action.retryEligibility ??
+        ((action.retryable ?? true) && withinBudget
+          ? "retry_eligible"
+          : withinBudget
+            ? "retry_blocked_non_retryable"
+            : "retry_blocked_max_attempts");
       return {
         ...context,
         state: "failed",
         errorMessage: action.errorMessage,
-        retryable: canRetry,
+        retryable: eligibility === "retry_eligible",
+        retryEligibility: eligibility,
         updatedAt: now,
       };
     }
 
     case "RETRY": {
-      if (context.state !== "failed") {
+      if (context.state !== "failed" && context.state !== "unknown_outcome") {
         throw new Error(`Cannot retry from state: ${context.state}`);
       }
-      if (!context.retryable) {
-        throw new Error("Transaction is not retryable (max retries exceeded or non-retryable error)");
+      if (context.retryEligibility !== "retry_eligible" || !context.retryable) {
+        throw new Error(
+          `Retry blocked (${context.retryEligibility}). ${
+            context.retryEligibility === "retry_blocked_unknown_outcome"
+              ? "Verify the transaction outcome on-chain before retrying."
+              : context.retryEligibility === "retry_blocked_sequence_refresh_required"
+                ? "Refresh the account sequence and rebuild the transaction before retrying."
+                : context.retryEligibility === "retry_blocked_max_attempts"
+                  ? "Maximum retries have been exhausted."
+                  : "The failure is not retryable."
+          }`,
+        );
       }
       return {
         ...context,
         state: "preparing",
         errorMessage: null,
         retryable: false,
+        retryEligibility: "retry_blocked_non_retryable",
         retryCount: context.retryCount + 1,
         updatedAt: now,
       };
@@ -211,6 +266,7 @@ export function applyAction(
         toState: next.state,
         transactionHash: next.transactionHash ?? undefined,
         retryCount: next.retryCount,
+        retryEligibility: next.retryEligibility,
       },
       correlationId,
     );
@@ -240,21 +296,25 @@ export function isTerminalState(state: TransactionConfirmationState): boolean {
 }
 
 /**
- * Derives whether a given state is an active (in-progress) state.
+ * Whether the flow is still actively progressing (or awaiting outcome
+ * resolution). `unknown_outcome` counts as active: it is being verified, not
+ * finished.
  */
 export function isActiveState(state: TransactionConfirmationState): boolean {
   return (
     state === "preparing" ||
     state === "awaiting_wallet" ||
     state === "submitted" ||
-    state === "confirming"
+    state === "confirming" ||
+    state === "unknown_outcome"
   );
 }
 
-/**
- * Returns a percentage (0–100) representing overall progress for a given state.
- * Useful for progress bar UIs.
- */
+/** True while the transaction's final outcome has not been determined. */
+export function isUnknownOutcomeState(state: TransactionConfirmationState): boolean {
+  return state === "unknown_outcome";
+}
+
 export function getStateProgress(state: TransactionConfirmationState): number {
   switch (state) {
     case "preparing":
@@ -263,6 +323,8 @@ export function getStateProgress(state: TransactionConfirmationState): number {
       return 30;
     case "submitted":
       return 60;
+    case "unknown_outcome":
+      return 70;
     case "confirming":
       return 80;
     case "confirmed":

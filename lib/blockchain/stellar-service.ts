@@ -1,15 +1,28 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { createHash, randomUUID } from "crypto";
+import { createHash } from "crypto";
 import {
   AuditEventType,
   StellarTransactionResult,
   StellarTransaction,
+  SubmissionFailureKind,
+  TransactionRetryEligibility,
 } from "@/types/blockchain";
 import { loadStellarConfig, isConfigured, getExplorerUrl } from "./stellar-config";
 import { logBlockchainOperation, generateCorrelationId } from "./logger";
 import { deriveMemoGroupId, validateMemoGroupId, STELLAR_MEMO_MAX_BYTES } from "./memo";
 import { upsertTransactionReceipt } from "./transaction-receipts";
 import { assessWalletBalance, stroopsToXlm, type HorizonBalanceRecord } from "./wallet-balance";
+import {
+  AccountSequenceCoordinator,
+  AccountSequenceUnavailableError,
+  buildSequenceSnapshot,
+  createHorizonAccountLoader,
+} from "./account-sequence";
+import {
+  submitTransactionSafely,
+  type SafeSubmissionResult,
+  type SubmissionFailure,
+} from "./transaction-submission";
 
 // Retry configuration
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -17,8 +30,13 @@ const BASE_RETRY_DELAY_MS = 1000;
 const MAX_RETRY_DELAY_MS = 30000;
 const NATIVE_ANCHOR_AMOUNT = "0.0000001";
 
+/** Attempt statuses recorded for ambiguous submissions whose outcome is unknown. */
+const UNKNOWN_OUTCOME_ERROR_TYPES = ["UnknownOutcome", "AmbiguousNetworkOutcome"];
+
 /**
  * Determines if an error is retryable based on its type and content.
+ * Used for read-only Horizon queries (transaction lookups); submission
+ * failures go through the safety layer in transaction-submission.ts.
  */
 function isRetryableError(error: any): boolean {
   if (!error) return false;
@@ -101,7 +119,7 @@ type SupabaseSelectResult = PromiseLike<{ data: any; error: any }> & {
   in: (column: string, values: any[]) => SupabaseSelectResult;
   order: (column: string, options: { ascending: boolean }) => SupabaseSelectResult;
   limit: (count: number) => SupabaseSelectResult;
-  single: () => PromiseLike<{ data: any; error: any }>;
+  single: () => PromiseLike<{ error: any; data: any }>;
   maybeSingle: () => PromiseLike<{ data: any; error: any }>;
 };
 
@@ -287,103 +305,122 @@ async function rejectionForInsufficientBalance({
   return errorMsg;
 }
 
+// ── Account sequence coordination ────────────────────────────────────────────
+
+const sequenceCoordinators = new Map<string, AccountSequenceCoordinator>();
+
 /**
- * Submits a transaction to Stellar with retry logic and exponential backoff.
+ * Returns the process-wide sequence coordinator for a Horizon server, creating
+ * it on first use. Coordinators are keyed by Horizon URL so configuration
+ * changes never reuse a stale loader.
  */
-async function submitWithRetry(
-  server: StellarSdk.Horizon.Server,
-  transaction: StellarSdk.Transaction,
-  maxAttempts: number = DEFAULT_MAX_ATTEMPTS,
-  correlationId?: string
-): Promise<{ result: any; attempts: number }> {
-  let lastError: any;
-  let attempts: number;
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    attempts = attempt;
-
-    try {
-      logBlockchainOperation("info", `Transaction submission attempt ${attempt}/${maxAttempts}`, {
-        attempt,
-        maxAttempts,
-      }, correlationId);
-
-      const result = await server.submitTransaction(transaction);
-
-      if (attempt > 1) {
-        logBlockchainOperation("info", `Transaction succeeded after ${attempt} attempts`, {
-          attempt,
-          transactionHash: result.hash,
-        }, correlationId);
-      }
-
-      return { result, attempts };
-    } catch (error: any) {
-      lastError = error;
-      const retryable = isRetryableError(error);
-
-      logBlockchainOperation(
-        retryable && attempt < maxAttempts ? "warn" : "error",
-        `Transaction submission failed (attempt ${attempt}/${maxAttempts})`,
-        {
-          attempt,
-          maxAttempts,
-          retryable,
-          error: {
-            type: error.name || "UnknownError",
-            message: error.message || "Unknown error",
-          },
-        },
-        correlationId
-      );
-
-      // Don't retry non-retryable errors
-      if (!retryable || attempt >= maxAttempts) {
-        break;
-      }
-
-      // Calculate backoff delay
-      const delay = calculateBackoffDelay(attempt);
-      logBlockchainOperation("info", `Retrying in ${Math.round(delay)}ms`, {
-        delay,
-        attempt,
-      }, correlationId);
-
-      await new Promise((resolve) => setTimeout(resolve, delay));
-    }
+function getSequenceCoordinator(horizonUrl: string, server: StellarSdk.Horizon.Server): AccountSequenceCoordinator {
+  let coordinator = sequenceCoordinators.get(horizonUrl);
+  if (!coordinator) {
+    coordinator = new AccountSequenceCoordinator({
+      loadAccount: createHorizonAccountLoader(server as unknown as {
+        loadAccount: (accountId: string) => Promise<{ sequence: string | number }>;
+      }),
+    });
+    sequenceCoordinators.set(horizonUrl, coordinator);
   }
-
-  throw lastError;
+  return coordinator;
 }
 
-/**
- * Submits a metadata hash to the Stellar blockchain with idempotency and retry.
- */
-export async function submitMetadataHash(
-  groupId: string,
-  metadataHash: string,
-  maxFee?: string | number,
+async function loadAccountWithTimeout(
+  server: StellarSdk.Horizon.Server,
+  sourcePublicKey: string,
+  timeoutMs: number,
+): Promise<any> {
+  return Promise.race([
+    server.loadAccount(sourcePublicKey),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("Timeout loading account")), timeoutMs),
+    ),
+  ]);
+}
+
+function networkPassphraseFor(network: string) {
+  return network === "testnet"
+    ? StellarSdk.Networks.TESTNET
+    : StellarSdk.Networks.PUBLIC;
+}
+
+function friendlySubmissionError(
+  failure: SubmissionFailure | undefined,
+  rawMessage: string,
+): string {
+  const message = failure?.message ?? rawMessage ?? "";
+
+  if (failure?.kind === "sequence_conflict" || rawMessage.includes("tx_bad_seq")) {
+    return "Transaction sequence error. The account sequence was refreshed; please retry the operation.";
+  }
+  if (rawMessage.includes("op_underfunded")) {
+    return "Insufficient XLM balance to complete the transaction. Please fund your account.";
+  }
+  if (rawMessage.includes("tx_insufficient_fee")) {
+    return "Network fee too low. Please try again with a higher fee.";
+  }
+  if (rawMessage.includes("timeout")) {
+    return "The network request timed out. The transaction outcome is being verified.";
+  }
+  return message || "Transaction was rejected by the network. Please check your account and try again.";
+}
+
+// ── Centralised anchoring submission ─────────────────────────────────────────
+
+type AnchoringSubmissionType = "metadata_hash" | "audit_event";
+
+interface AnchoringSubmissionInput {
+  submissionType: AnchoringSubmissionType;
+  groupId: string;
+  /** Validated memo embedded in the transaction. */
+  memo: string;
+  payloadHash: string;
+  auditEventId?: string | null;
+  maxFee?: string | number;
   options?: {
     supabase?: SupabaseClientLike;
     idempotencyKey?: string;
     maxAttempts?: number;
     skipDuplicateCheck?: boolean;
-  }
+  };
+}
+
+/**
+ * Runs one safe anchoring submission (metadata hash or audit event).
+ *
+ * Centralises preparation and submission so every Stellar write in the app
+ * follows the same lifecycle:
+ *  1. fetch the latest account sequence (and balance gate) before building,
+ *  2. build and sign the transaction with a sequence reserved by the
+ *     coordinator (distinct across concurrent submissions),
+ *  3. submit exactly once through the safety layer, which verifies acceptance
+ *     before success is reported and recovers ambiguous outcomes on-chain,
+ *  4. on a definitive sequence conflict, refresh the sequence and rebuild —
+ *     never resubmit the same signed envelope,
+ *  5. persist attempt status, receipts, and lifecycle logs at every step.
+ */
+async function runAnchoringSubmission(
+  input: AnchoringSubmissionInput,
 ): Promise<StellarTransactionResult & { attemptId?: string; isDuplicate?: boolean }> {
+  const { submissionType, groupId, memo, payloadHash, auditEventId, maxFee, options } = input;
   const correlationId = generateCorrelationId();
   const startTime = Date.now();
 
-  // Check configuration
   if (!isConfigured()) {
     logBlockchainOperation("warn", "Skipping blockchain submission - configuration missing", {
       groupId,
-      metadataHash,
+      payloadHash,
+      submissionType,
       configured: false,
     }, correlationId);
 
     return {
       success: false,
       error: "Stellar configuration not available",
+      outcome: "failed",
+      verified: false,
     };
   }
 
@@ -392,38 +429,28 @@ export async function submitMetadataHash(
     return {
       success: false,
       error: "Failed to load Stellar configuration",
+      outcome: "failed",
+      verified: false,
     };
   }
 
-  // Derive the group memo from the room ID
-  const memoGroupId = deriveMemoGroupId(groupId);
-
-  // Validate the derived memo before building the transaction
-  const memoValidation = validateMemoGroupId(memoGroupId);
-  if (!memoValidation.valid) {
-    logBlockchainOperation("error", "Invalid memo derived for group", {
-      groupId,
-      memoGroupId,
-      reason: memoValidation.reason,
-    }, correlationId);
-    return {
-      success: false,
-      error: `Memo validation failed: ${memoValidation.reason}`,
-    };
-  }
-
-  // Idempotency check
+  // Idempotency check: a recorded attempt either short-circuits duplicates or
+  // gives us the attempt row to attach lifecycle events to.
   let attemptId: string | undefined;
-  let isDuplicate = false;
+  let idempotencyKey: string | undefined;
 
   if (options?.supabase && !options?.skipDuplicateCheck) {
-    const idempotencyKey = options.idempotencyKey || generateIdempotencyKey(groupId, "metadata_hash", metadataHash);
+    idempotencyKey =
+      options.idempotencyKey ||
+      generateIdempotencyKey(groupId, submissionType, submissionType === "metadata_hash" ? payloadHash : `${auditEventId}:${payloadHash}`);
+
     const attemptResult = await recordTransactionAttempt({
       supabase: options.supabase,
       idempotencyKey,
-      submissionType: "metadata_hash",
+      submissionType,
       groupId,
-      payloadHash: metadataHash,
+      payloadHash,
+      auditEventId: auditEventId ?? undefined,
       maxAttempts: options.maxAttempts,
     });
 
@@ -440,10 +467,13 @@ export async function submitMetadataHash(
         return {
           success: existing.status === "submitted",
           transactionHash: existing.stellar_tx_hash ?? undefined,
-          memoGroupId: existing.stellar_memo ?? undefined,
+          memoGroupId: submissionType === "metadata_hash" ? existing.stellar_memo ?? undefined : undefined,
+          auditMemo: submissionType === "audit_event" ? existing.stellar_memo ?? undefined : undefined,
           feeCharged: existing.fee_charged ?? undefined,
           attemptId: existing.id,
           isDuplicate: true,
+          outcome: existing.status === "submitted" ? "confirmed" : "failed",
+          verified: existing.status === "submitted",
         };
       }
       attemptId = attemptResult.attempt?.id;
@@ -452,30 +482,30 @@ export async function submitMetadataHash(
 
   logBlockchainOperation("info", "Initiating blockchain transaction", {
     groupId,
-    metadataHash,
+    payloadHash,
+    submissionType,
     network: config.network,
     attemptId,
+    memoByteLength: Buffer.byteLength(memo, "utf8"),
+    memoMaxBytes: STELLAR_MEMO_MAX_BYTES,
   }, correlationId);
 
-  let transactionHash: string | undefined;
+  const maxAttempts = options?.maxAttempts || DEFAULT_MAX_ATTEMPTS;
+  const feeToUse = maxFee ? maxFee.toString() : StellarSdk.BASE_FEE;
+
   try {
-    // Initialize Stellar SDK
     const server = new StellarSdk.Horizon.Server(config.horizonUrl);
     const sourceKeypair = StellarSdk.Keypair.fromSecret(config.sourceSecret);
     const sourcePublicKey = sourceKeypair.publicKey();
+    const coordinator = getSequenceCoordinator(config.horizonUrl, server);
 
-    // Load source account with retry
-    let account;
+    // ── Latest account state: sequence snapshot + balance gate ──────────────
+    let accountRecord: any;
+    let sequenceSnapshotSequence: string;
     try {
-      account = await Promise.race([
-        server.loadAccount(sourcePublicKey),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Timeout loading account")), config.transactionTimeout)
-        ),
-      ]);
+      accountRecord = await loadAccountWithTimeout(server, sourcePublicKey, config.transactionTimeout);
     } catch (loadError: any) {
-      // Check if account needs funding
-      if (loadError.response?.status === 404) {
+      if (loadError?.response?.status === 404) {
         const errorMsg = "Stellar source account not found. Account may need funding.";
         logBlockchainOperation("error", errorMsg, {
           groupId,
@@ -496,23 +526,28 @@ export async function submitMetadataHash(
           success: false,
           error: errorMsg,
           attemptId,
+          outcome: "failed",
+          verified: true,
+          failureKind: "rejected",
         };
       }
       throw loadError;
     }
 
+    // Seed the coordinator with the sequence we just observed so the build
+    // below uses the freshest known account sequence.
+    const snapshot = buildSequenceSnapshot(sourcePublicKey, accountRecord);
+    coordinator.adopt(sourcePublicKey, snapshot);
+    sequenceSnapshotSequence = snapshot.sequence;
+
     logBlockchainOperation("info", "Derived group memo for transaction", {
       groupId,
-      memoGroupId,
-      memoByteLength: Buffer.byteLength(memoGroupId, "utf8"),
-      memoMaxBytes: STELLAR_MEMO_MAX_BYTES,
+      memo,
     }, correlationId);
-
-    const feeToUse = maxFee ? maxFee.toString() : StellarSdk.BASE_FEE;
 
     const balanceError = await rejectionForInsufficientBalance({
       walletId: sourcePublicKey,
-      balances: account.balances ?? [],
+      balances: accountRecord.balances ?? [],
       feeStroops: feeToUse,
       attemptId,
       supabase: options?.supabase,
@@ -522,95 +557,266 @@ export async function submitMetadataHash(
         success: false,
         error: balanceError,
         attemptId,
+        outcome: "failed",
+        verified: true,
+        failureKind: "rejected",
       };
     }
 
-    const transaction = new StellarSdk.TransactionBuilder(account, {
-      fee: feeToUse,
-      networkPassphrase: config.network === "testnet"
-        ? StellarSdk.Networks.TESTNET
-        : StellarSdk.Networks.PUBLIC,
-    })
-      .addOperation(
-        StellarSdk.Operation.payment({
-          destination: sourcePublicKey,
-          asset: StellarSdk.Asset.native(),
-          amount: NATIVE_ANCHOR_AMOUNT,
-        })
+    let transactionHash: string | undefined;
+    let lastSubmission: SafeSubmissionResult | null = null;
+
+    for (let round = 1; round <= maxAttempts; round++) {
+      // Reserve a sequence that is distinct from any concurrent build.
+      const reservation = await coordinator.reserve(sourcePublicKey, correlationId);
+      sequenceSnapshotSequence = reservation.sequence;
+
+      const transaction = new StellarSdk.TransactionBuilder(
+        {
+          account_id: sourcePublicKey,
+          sequence: reservation.sequence,
+          // The SDK reads helper methods from the source account; supply them
+          // from the reserved sequence so builds never share a sequence.
+          accountId: () => sourcePublicKey,
+          sequenceNumber: () => reservation.sequence,
+          incrementSequenceNumber: () => {},
+          incrementSequence: () => {},
+        } as unknown as StellarSdk.Account,
+        {
+          fee: feeToUse,
+          networkPassphrase: networkPassphraseFor(config.network),
+        },
       )
-      .addMemo(StellarSdk.Memo.text(memoGroupId))
-      .setTimeout(30)
-      .build();
+        .addOperation(
+          StellarSdk.Operation.payment({
+            destination: sourcePublicKey,
+            asset: StellarSdk.Asset.native(),
+            amount: NATIVE_ANCHOR_AMOUNT,
+          })
+        )
+        .addMemo(StellarSdk.Memo.text(memo))
+        .setTimeout(30)
+        .build();
 
-    // Sign transaction
-    transaction.sign(sourceKeypair);
-    transactionHash = transaction.hash().toString("hex");
+      transaction.sign(sourceKeypair);
+      transactionHash = transaction.hash().toString("hex");
 
-    // Submit with retry logic
-    const maxAttempts = options?.maxAttempts || DEFAULT_MAX_ATTEMPTS;
-    const { result, attempts } = await submitWithRetry(
-      server,
-      transaction,
-      maxAttempts,
-      correlationId
-    );
+      const submission = await submitTransactionSafely({
+        submit: () => server.submitTransaction(transaction),
+        transactionHash,
+        getTransaction: (hash) => getTransaction(hash, 1),
+        attemptCount: round,
+        maxAttempts,
+        correlationId,
+      });
+      lastSubmission = submission;
 
-    const duration = Date.now() - startTime;
-    const feeCharged = (result as any).fee_charged ? (result as any).fee_charged.toString() : feeToUse.toString();
+      if (submission.status === "confirmed" && submission.verified) {
+        reservation.commit();
 
-    logBlockchainOperation("info", "Blockchain transaction successful", {
-      groupId,
-      metadataHash,
-      memoGroupId,
-      transactionHash: result.hash,
-      feeCharged,
-      duration,
-      ledger: result.ledger,
-      attempts,
-    }, correlationId);
+        const duration = Date.now() - startTime;
+        const feeCharged =
+          submission.feeCharged && submission.feeCharged !== ""
+            ? submission.feeCharged
+            : feeToUse.toString();
+        const ledger = submission.ledger ?? null;
 
-    // Update attempt record with success
+        logBlockchainOperation("info", "Blockchain transaction successful", {
+          groupId,
+          payloadHash,
+          submissionType,
+          memo,
+          transactionHash: submission.transactionHash ?? transactionHash,
+          feeCharged,
+          duration,
+          ledger,
+          attempts: round,
+        }, correlationId);
+
+        if (attemptId && options?.supabase) {
+          await updateTransactionAttemptStatus(options.supabase, attemptId, {
+            status: "submitted",
+            stellarTxHash: submission.transactionHash ?? transactionHash,
+            stellarMemo: memo,
+            feeCharged,
+            ledger: ledger ?? undefined,
+            submittedAt: new Date().toISOString(),
+            confirmedAt: new Date().toISOString(),
+            incrementAttempt: true,
+          });
+          try {
+            await upsertTransactionReceipt({
+              supabase: options.supabase,
+              transactionHash: submission.transactionHash ?? transactionHash,
+              operationId: auditEventId ?? attemptId,
+              status: "confirmed",
+              ledgerSequence: ledger ?? null,
+              confirmedAt: new Date().toISOString(),
+              metadata: { group_id: groupId, submission_type: submissionType, memo },
+            });
+          } catch (receiptError) {
+            logBlockchainOperation("warn", "Failed to persist transaction receipt", {
+              transactionHash: submission.transactionHash ?? transactionHash,
+              operationId: auditEventId ?? attemptId ?? null,
+              error: {
+                type: receiptError instanceof Error ? receiptError.name : "UnknownError",
+                message: receiptError instanceof Error ? receiptError.message : "Unknown error",
+              },
+            }, correlationId);
+          }
+        }
+
+        return {
+          success: true,
+          transactionHash: submission.transactionHash ?? transactionHash,
+          feeCharged,
+          memoGroupId: submissionType === "metadata_hash" ? memo : undefined,
+          auditMemo: submissionType === "audit_event" ? memo : undefined,
+          attemptId,
+          isDuplicate: false,
+          outcome: "confirmed",
+          verified: true,
+        };
+      }
+
+      // Nothing was applied for this round; release the reserved sequence.
+      reservation.rollback();
+
+      if (submission.status === "unknown_outcome") {
+        // Ambiguous outcome: never resubmit. Record the hash so the outcome can
+        // be verified, and report the situation to the caller.
+        if (attemptId && options?.supabase) {
+          await updateTransactionAttemptStatus(options.supabase, attemptId, {
+            status: "failed",
+            stellarTxHash: transactionHash,
+            stellarMemo: memo,
+            lastError: submission.failure?.message ?? "Submission outcome unknown",
+            lastErrorType: "UnknownOutcome",
+            lastErrorCode: submission.failure?.code ?? undefined,
+            submittedAt: new Date().toISOString(),
+            failedAt: new Date().toISOString(),
+            incrementAttempt: true,
+          });
+          try {
+            await upsertTransactionReceipt({
+              supabase: options.supabase,
+              transactionHash: transactionHash!,
+              operationId: auditEventId ?? attemptId,
+              status: "pending",
+              errorMessage: submission.failure?.message ?? "Outcome unknown; pending on-chain verification",
+              metadata: { group_id: groupId, submission_type: submissionType, memo },
+            });
+          } catch (receiptError) {
+            logBlockchainOperation("warn", "Failed to persist unknown-outcome receipt", {
+              transactionHash,
+              operationId: auditEventId ?? attemptId ?? null,
+              error: {
+                type: receiptError instanceof Error ? receiptError.name : "UnknownError",
+                message: receiptError instanceof Error ? receiptError.message : "Unknown error",
+              },
+            }, correlationId);
+          }
+        }
+
+        return {
+          success: false,
+          transactionHash,
+          memoGroupId: submissionType === "metadata_hash" ? memo : undefined,
+          auditMemo: submissionType === "audit_event" ? memo : undefined,
+          attemptId,
+          isDuplicate: false,
+          outcome: "unknown_outcome",
+          verified: false,
+          requiresOutcomeVerification: true,
+          retryEligibility: "retry_blocked_unknown_outcome",
+          failureKind: submission.failure?.kind ?? "ambiguous_network",
+          error:
+            submission.failure?.message ??
+            "The transaction outcome could not be determined. It will be verified before the operation is retried.",
+        };
+      }
+
+      const failure = submission.failure;
+
+      // Sequence conflict: definitively rejected, safe to rebuild with a fresh
+      // sequence as long as rounds remain.
+      if (failure?.kind === "sequence_conflict" && round < maxAttempts) {
+        await coordinator.refreshAfterConflict({
+          accountId: sourcePublicKey,
+          previousSequence: sequenceSnapshotSequence,
+          correlationId,
+        });
+        continue;
+      }
+
+      // Rate-limit refusal: the transaction was never applied, so a rebuilt
+      // attempt is safe once the backoff has elapsed.
+      if (failure?.retryEligibility === "retry_eligible" && round < maxAttempts) {
+        const delay = calculateBackoffDelay(round);
+        logBlockchainOperation("warn", `Retrying submission after backoff`, {
+          transactionHash,
+          delay,
+          round,
+          failureKind: failure.kind,
+        }, correlationId);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+
+      break;
+    }
+
+    // Definitive failure (rejection, exhausted retries, or sequence conflicts
+    // that kept occurring after refreshes).
+    const failure = lastSubmission?.failure;
+    const rawMessage = failure?.diagnostics?.rawMessage ?? failure?.message ?? "Transaction failed";
+
     if (attemptId && options?.supabase) {
       await updateTransactionAttemptStatus(options.supabase, attemptId, {
-        status: "submitted",
-        stellarTxHash: result.hash,
-        stellarMemo: memoGroupId,
-        feeCharged,
-        ledger: result.ledger,
-        submittedAt: new Date().toISOString(),
-        confirmedAt: new Date().toISOString(),
+        status: "failed",
+        stellarTxHash: transactionHash,
+        stellarMemo: memo,
+        lastError: failure?.message ?? rawMessage,
+        lastErrorType: failure?.kind === "sequence_conflict" ? "SequenceConflict" : failure?.diagnostics?.errorType,
+        lastErrorCode: failure?.code ?? undefined,
+        failedAt: new Date().toISOString(),
         incrementAttempt: true,
       });
-      try {
-        await upsertTransactionReceipt({
-          supabase: options.supabase,
-          transactionHash: result.hash,
-          operationId: attemptId,
-          status: "confirmed",
-          ledgerSequence: result.ledger,
-          blockTimestamp: (result as any).created_at ?? null,
-          confirmedAt: new Date().toISOString(),
-          metadata: { group_id: groupId, submission_type: "metadata_hash", memo: memoGroupId },
-        });
-      } catch (receiptError) {
-        logBlockchainOperation("warn", "Failed to persist transaction receipt", {
-          transactionHash: result.hash,
-          operationId: attemptId,
-          error: {
-            type: receiptError instanceof Error ? receiptError.name : "UnknownError",
-            message: receiptError instanceof Error ? receiptError.message : "Unknown error",
-          },
-        }, correlationId);
+      if (transactionHash) {
+        try {
+          await upsertTransactionReceipt({
+            supabase: options.supabase,
+            transactionHash,
+            operationId: auditEventId ?? attemptId,
+            status: "failed",
+            errorMessage: failure?.message ?? rawMessage,
+            metadata: { group_id: groupId, submission_type: submissionType, memo },
+          });
+        } catch (receiptError) {
+          logBlockchainOperation("warn", "Failed to persist failed transaction receipt", {
+            transactionHash,
+            operationId: auditEventId ?? attemptId ?? null,
+            error: {
+              type: receiptError instanceof Error ? receiptError.name : "UnknownError",
+              message: receiptError instanceof Error ? receiptError.message : "Unknown error",
+            },
+          }, correlationId);
+        }
       }
     }
 
     return {
-      success: true,
-      transactionHash: result.hash,
-      feeCharged,
-      memoGroupId,
+      success: false,
+      transactionHash,
+      memoGroupId: submissionType === "metadata_hash" ? memo : undefined,
+      auditMemo: submissionType === "audit_event" ? memo : undefined,
       attemptId,
       isDuplicate: false,
+      outcome: "failed",
+      verified: true,
+      retryEligibility: failure?.retryEligibility ?? "retry_blocked_non_retryable",
+      failureKind: failure?.kind ?? "rejected",
+      error: friendlySubmissionError(failure, rawMessage),
     };
   } catch (error: any) {
     const duration = Date.now() - startTime;
@@ -621,7 +827,8 @@ export async function submitMetadataHash(
 
     logBlockchainOperation("error", "Blockchain transaction failed", {
       groupId,
-      metadataHash,
+      payloadHash,
+      submissionType,
       duration,
       retryable,
       error: {
@@ -630,7 +837,12 @@ export async function submitMetadataHash(
       },
     }, correlationId);
 
-    // Update attempt record with failure
+    // Sequence-fetch failures carry their own actionable message.
+    const sequenceMessage =
+      error instanceof AccountSequenceUnavailableError
+        ? `Failed to prepare transaction: ${error.message}`
+        : null;
+
     if (attemptId && options?.supabase) {
       const nextRetryAt = retryable
         ? new Date(Date.now() + calculateBackoffDelay(1)).toISOString()
@@ -638,8 +850,8 @@ export async function submitMetadataHash(
 
       await updateTransactionAttemptStatus(options.supabase, attemptId, {
         status: "failed",
-        lastError: errorMessage,
-        lastErrorType: errorType,
+        lastError: sequenceMessage ?? errorMessage,
+        lastErrorType: error instanceof AccountSequenceUnavailableError ? `Sequence${error.code}` : errorType,
         lastErrorCode: errorCode,
         failedAt: new Date().toISOString(),
         incrementAttempt: true,
@@ -647,53 +859,65 @@ export async function submitMetadataHash(
       });
     }
 
-    if (transactionHash && attemptId && options?.supabase) {
-      try {
-        await upsertTransactionReceipt({
-          supabase: options.supabase,
-          transactionHash,
-          operationId: attemptId,
-          status: "failed",
-          errorMessage,
-          metadata: { group_id: groupId, submission_type: "metadata_hash", memo: memoGroupId },
-        });
-      } catch (receiptError) {
-        logBlockchainOperation("warn", "Failed to persist failed transaction receipt", {
-          transactionHash,
-          operationId: attemptId,
-          error: {
-            type: receiptError instanceof Error ? receiptError.name : "UnknownError",
-            message: receiptError instanceof Error ? receiptError.message : "Unknown error",
-          },
-        }, correlationId);
-      }
-    }
-
-    // Provide user-friendly error messages
-    let userError = errorMessage;
-    if (errorMessage.includes("op_underfunded")) {
-      userError = "Insufficient XLM balance to complete the transaction. Please fund your account.";
-    } else if (errorMessage.includes("tx_insufficient_fee")) {
-      userError = "Network fee too low. Please try again with a higher fee.";
-    } else if (errorMessage.includes("tx_bad_seq")) {
-      userError = "Transaction sequence error. Please try again.";
-    } else if (errorMessage.includes("timeout")) {
-      userError = "The network request timed out. Please try again.";
-    } else if (!retryable && errorMessage === "Transaction failed") {
-      userError = "Transaction was rejected by the network. Please check your account and try again.";
-    }
-
     return {
       success: false,
-      error: userError,
+      memoGroupId: submissionType === "metadata_hash" ? memo : undefined,
+      auditMemo: submissionType === "audit_event" ? memo : undefined,
       attemptId,
       isDuplicate: false,
+      outcome: "failed",
+      verified: true,
+      failureKind: "rejected",
+      error: sequenceMessage ?? friendlySubmissionError(undefined, errorMessage),
     };
   }
 }
 
 /**
- * Submits an immutable audit marker to Stellar with idempotency and retry.
+ * Submits a metadata hash to the Stellar blockchain with sequence safety,
+ * idempotency, and verified outcomes.
+ */
+export async function submitMetadataHash(
+  groupId: string,
+  metadataHash: string,
+  maxFee?: string | number,
+  options?: {
+    supabase?: SupabaseClientLike;
+    idempotencyKey?: string;
+    maxAttempts?: number;
+    skipDuplicateCheck?: boolean;
+  }
+): Promise<StellarTransactionResult & { attemptId?: string; isDuplicate?: boolean }> {
+  const memoGroupId = deriveMemoGroupId(groupId);
+  const memoValidation = validateMemoGroupId(memoGroupId);
+  if (!memoValidation.valid) {
+    logBlockchainOperation("error", "Invalid memo derived for group", {
+      groupId,
+      memoGroupId,
+      reason: memoValidation.reason,
+    });
+    return {
+      success: false,
+      error: `Memo validation failed: ${memoValidation.reason}`,
+      outcome: "failed",
+      verified: true,
+      failureKind: "rejected",
+    };
+  }
+
+  return runAnchoringSubmission({
+    submissionType: "metadata_hash",
+    groupId,
+    memo: memoGroupId,
+    payloadHash: metadataHash,
+    maxFee,
+    options,
+  });
+}
+
+/**
+ * Submits an immutable audit marker to Stellar with sequence safety,
+ * idempotency, and verified outcomes.
  */
 export async function submitAuditEvent(
   groupId: string,
@@ -708,267 +932,27 @@ export async function submitAuditEvent(
     skipDuplicateCheck?: boolean;
   }
 ): Promise<StellarTransactionResult & { attemptId?: string; isDuplicate?: boolean }> {
-  const correlationId = generateCorrelationId();
-  const startTime = Date.now();
-
-  if (!isConfigured()) {
-    logBlockchainOperation("warn", "Skipping audit transaction - configuration missing", {
-      groupId,
-      eventId,
-      eventType,
-      metadataHash,
-      configured: false,
-    }, correlationId);
-
-    return {
-      success: false,
-      error: "Stellar configuration not available",
-    };
-  }
-
-  const config = loadStellarConfig();
-  if (!config) {
-    return {
-      success: false,
-      error: "Failed to load Stellar configuration",
-    };
-  }
-
   const auditMemo = deriveMemoGroupId(groupId);
   const memoValidation = validateMemoGroupId(auditMemo);
   if (!memoValidation.valid) {
     return {
       success: false,
       error: `Audit memo validation failed: ${memoValidation.reason}`,
+      outcome: "failed",
+      verified: true,
+      failureKind: "rejected",
     };
   }
 
-  // Idempotency check
-  let attemptId: string | undefined;
-  let isDuplicate = false;
-
-  if (options?.supabase && !options?.skipDuplicateCheck) {
-    const idempotencyKey = options.idempotencyKey || generateIdempotencyKey(groupId, "audit_event", `${eventId}:${metadataHash}`);
-    const attemptResult = await recordTransactionAttempt({
-      supabase: options.supabase,
-      idempotencyKey,
-      submissionType: "audit_event",
-      groupId,
-      payloadHash: `${eventId}:${metadataHash}`,
-      auditEventId: eventId,
-      maxAttempts: options.maxAttempts,
-    });
-
-    if (attemptResult) {
-      if (attemptResult.isDuplicate) {
-        const existing = attemptResult.attempt;
-        return {
-          success: existing.status === "submitted",
-          transactionHash: existing.stellar_tx_hash ?? undefined,
-          auditMemo: existing.stellar_memo ?? undefined,
-          feeCharged: existing.fee_charged ?? undefined,
-          attemptId: existing.id,
-          isDuplicate: true,
-        };
-      }
-      attemptId = attemptResult.attempt?.id;
-    }
-  }
-
-  let transactionHash: string | undefined;
-  try {
-    const server = new StellarSdk.Horizon.Server(config.horizonUrl);
-    const sourceKeypair = StellarSdk.Keypair.fromSecret(config.sourceSecret);
-    const sourcePublicKey = sourceKeypair.publicKey();
-
-    const account = await Promise.race([
-      server.loadAccount(sourcePublicKey),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Timeout loading account")), config.transactionTimeout)
-      ),
-    ]);
-
-    const feeToUse = maxFee ? maxFee.toString() : StellarSdk.BASE_FEE;
-
-    const balanceError = await rejectionForInsufficientBalance({
-      walletId: sourcePublicKey,
-      balances: account.balances ?? [],
-      feeStroops: feeToUse,
-      attemptId,
-      supabase: options?.supabase,
-    });
-    if (balanceError) {
-      return {
-        success: false,
-        error: balanceError,
-        attemptId,
-      };
-    }
-
-    const transaction = new StellarSdk.TransactionBuilder(account, {
-      fee: feeToUse,
-      networkPassphrase: config.network === "testnet"
-        ? StellarSdk.Networks.TESTNET
-        : StellarSdk.Networks.PUBLIC,
-    })
-      .addOperation(
-        StellarSdk.Operation.payment({
-          destination: sourcePublicKey,
-          asset: StellarSdk.Asset.native(),
-          amount: NATIVE_ANCHOR_AMOUNT,
-        })
-      )
-      .addMemo(StellarSdk.Memo.text(auditMemo))
-      .setTimeout(30)
-      .build();
-
-    transaction.sign(sourceKeypair);
-    transactionHash = transaction.hash().toString("hex");
-
-    // Submit with retry logic
-    const maxAttempts = options?.maxAttempts || DEFAULT_MAX_ATTEMPTS;
-    const { result, attempts } = await submitWithRetry(
-      server,
-      transaction,
-      maxAttempts,
-      correlationId
-    );
-
-    const duration = Date.now() - startTime;
-    const feeCharged = (result as any).fee_charged ? (result as any).fee_charged.toString() : feeToUse.toString();
-
-    logBlockchainOperation("info", "Audit transaction successful", {
-      groupId,
-      eventId,
-      eventType,
-      metadataHash,
-      auditMemo,
-      transactionHash: result.hash,
-      feeCharged,
-      duration,
-      ledger: result.ledger,
-      attempts,
-    }, correlationId);
-
-    // Update attempt record with success
-    if (attemptId && options?.supabase) {
-      await updateTransactionAttemptStatus(options.supabase, attemptId, {
-        status: "submitted",
-        stellarTxHash: result.hash,
-        stellarMemo: auditMemo,
-        feeCharged,
-        ledger: result.ledger,
-        submittedAt: new Date().toISOString(),
-        confirmedAt: new Date().toISOString(),
-        incrementAttempt: true,
-      });
-      try {
-        await upsertTransactionReceipt({
-          supabase: options.supabase,
-          transactionHash: result.hash,
-          operationId: eventId,
-          status: "confirmed",
-          ledgerSequence: result.ledger,
-          blockTimestamp: (result as any).created_at ?? null,
-          confirmedAt: new Date().toISOString(),
-          metadata: { group_id: groupId, submission_type: "audit_event", memo: auditMemo },
-        });
-      } catch (receiptError) {
-        logBlockchainOperation("warn", "Failed to persist transaction receipt", {
-          transactionHash: result.hash,
-          operationId: eventId,
-          error: {
-            type: receiptError instanceof Error ? receiptError.name : "UnknownError",
-            message: receiptError instanceof Error ? receiptError.message : "Unknown error",
-          },
-        }, correlationId);
-      }
-    }
-
-    return {
-      success: true,
-      transactionHash: result.hash,
-      feeCharged,
-      auditMemo,
-      attemptId,
-      isDuplicate: false,
-    };
-  } catch (error: any) {
-    const duration = Date.now() - startTime;
-    const retryable = isRetryableError(error);
-    const errorType = error.name || "UnknownError";
-    const errorMessage = error.message || "Transaction failed";
-    const errorCode = error.response?.status?.toString() || error.extras?.result_codes?.operations?.join(",");
-
-    logBlockchainOperation("error", "Audit transaction failed", {
-      groupId,
-      eventId,
-      eventType,
-      metadataHash,
-      auditMemo,
-      duration,
-      retryable,
-      error: {
-        type: errorType,
-        message: errorMessage,
-      },
-    }, correlationId);
-
-    // Update attempt record with failure
-    if (attemptId && options?.supabase) {
-      const nextRetryAt = retryable
-        ? new Date(Date.now() + calculateBackoffDelay(1)).toISOString()
-        : undefined;
-
-      await updateTransactionAttemptStatus(options.supabase, attemptId, {
-        status: "failed",
-        lastError: errorMessage,
-        lastErrorType: errorType,
-        lastErrorCode: errorCode,
-        failedAt: new Date().toISOString(),
-        incrementAttempt: true,
-        nextRetryAt,
-      });
-    }
-
-    if (transactionHash && eventId && options?.supabase) {
-      try {
-        await upsertTransactionReceipt({
-          supabase: options.supabase,
-          transactionHash,
-          operationId: eventId,
-          status: "failed",
-          errorMessage,
-          metadata: { group_id: groupId, submission_type: "audit_event", memo: auditMemo },
-        });
-      } catch (receiptError) {
-        logBlockchainOperation("warn", "Failed to persist failed transaction receipt", {
-          transactionHash,
-          operationId: eventId,
-          error: {
-            type: receiptError instanceof Error ? receiptError.name : "UnknownError",
-            message: receiptError instanceof Error ? receiptError.message : "Unknown error",
-          },
-        }, correlationId);
-      }
-    }
-
-    // User-friendly error messages
-    let userError = errorMessage;
-    if (errorMessage.includes("op_underfunded")) {
-      userError = "Insufficient XLM balance for audit transaction.";
-    } else if (errorMessage.includes("timeout")) {
-      userError = "Network request timed out. Please try again.";
-    }
-
-    return {
-      success: false,
-      auditMemo,
-      error: userError,
-      attemptId,
-      isDuplicate: false,
-    };
-  }
+  return runAnchoringSubmission({
+    submissionType: "audit_event",
+    groupId,
+    memo: auditMemo,
+    payloadHash: `${eventId}:${metadataHash}`,
+    auditEventId: eventId,
+    maxFee,
+    options,
+  });
 }
 
 /**
@@ -1058,6 +1042,11 @@ export function getTransactionExplorerUrl(txHash: string): string | null {
 
 /**
  * Retries a previously failed transaction attempt.
+ *
+ * Recovery workflow: attempts whose previous submission ended with an unknown
+ * outcome are verified on-chain first. A retry only proceeds when the previous
+ * outcome is known to be safe (definitive failure), which prevents duplicate
+ * execution of non-idempotent operations.
  */
 export async function retryFailedAttempt(
   supabase: SupabaseClientLike,
@@ -1076,6 +1065,8 @@ export async function retryFailedAttempt(
     return {
       success: false,
       error: "Transaction attempt not found",
+      outcome: "failed",
+      verified: true,
     };
   }
 
@@ -1086,7 +1077,87 @@ export async function retryFailedAttempt(
       memoGroupId: attempt.stellar_memo,
       feeCharged: attempt.fee_charged,
       attemptId,
+      outcome: "confirmed",
+      verified: true,
     };
+  }
+
+  // Unknown outcome from a previous submission: verify before doing anything
+  // that could apply the transaction a second time.
+  const hasUnknownOutcome =
+    UNKNOWN_OUTCOME_ERROR_TYPES.includes(attempt.last_error_type) ||
+    (attempt.stellar_tx_hash && attempt.status !== "submitted" && attempt.status !== "expired");
+
+  if (hasUnknownOutcome && attempt.stellar_tx_hash) {
+    const record = await getTransaction(attempt.stellar_tx_hash, 2);
+
+    if (record && record.successful) {
+      logBlockchainOperation("info", "Recovered unknown outcome as confirmed on-chain", {
+        attemptId,
+        transactionHash: attempt.stellar_tx_hash,
+        ledger: record.ledger,
+      }, correlationId);
+
+      await updateTransactionAttemptStatus(supabase, attemptId, {
+        status: "submitted",
+        ledger: record.ledger,
+        confirmedAt: new Date().toISOString(),
+        lastError: "",
+        lastErrorType: "",
+      });
+      try {
+        await upsertTransactionReceipt({
+          supabase,
+          transactionHash: attempt.stellar_tx_hash,
+          operationId: attempt.audit_event_id ?? attemptId,
+          status: "confirmed",
+          ledgerSequence: record.ledger,
+          confirmedAt: new Date().toISOString(),
+          metadata: { group_id: attempt.group_id, submission_type: attempt.submission_type },
+        });
+      } catch (receiptError) {
+        logBlockchainOperation("warn", "Failed to persist recovered receipt", {
+          attemptId,
+          transactionHash: attempt.stellar_tx_hash,
+          error: {
+            type: receiptError instanceof Error ? receiptError.name : "UnknownError",
+            message: receiptError instanceof Error ? receiptError.message : "Unknown error",
+          },
+        }, correlationId);
+      }
+
+      return {
+        success: true,
+        transactionHash: attempt.stellar_tx_hash,
+        memoGroupId: attempt.stellar_memo,
+        feeCharged: attempt.fee_charged,
+        attemptId,
+        outcome: "confirmed",
+        verified: true,
+      };
+    }
+
+    if (!record) {
+      // Still unknown: block the retry rather than risk a duplicate submission.
+      return {
+        success: false,
+        transactionHash: attempt.stellar_tx_hash,
+        attemptId,
+        outcome: "unknown_outcome",
+        verified: false,
+        requiresOutcomeVerification: true,
+        retryEligibility: "retry_blocked_unknown_outcome" as TransactionRetryEligibility,
+        failureKind: "ambiguous_network" as SubmissionFailureKind,
+        error:
+          "The previous submission's outcome is still unknown. Retrying now could submit the transaction twice; its status is being verified on-chain.",
+      };
+    }
+
+    // Record found and unsuccessful: definitive failure, safe to retry below.
+    logBlockchainOperation("info", "Verified previous submission failed on-chain; retry is safe", {
+      attemptId,
+      transactionHash: attempt.stellar_tx_hash,
+    }, correlationId);
   }
 
   if (attempt.attempt_count >= attempt.max_attempts) {
@@ -1094,6 +1165,9 @@ export async function retryFailedAttempt(
       success: false,
       error: `Maximum retry attempts (${attempt.max_attempts}) exceeded. Please try again later.`,
       attemptId,
+      outcome: "failed",
+      verified: true,
+      retryEligibility: "retry_blocked_max_attempts",
     };
   }
 
@@ -1119,6 +1193,8 @@ export async function retryFailedAttempt(
         success: false,
         error: "Cannot retry: original metadata hash not found",
         attemptId,
+        outcome: "failed",
+        verified: true,
       };
     }
 
@@ -1140,6 +1216,8 @@ export async function retryFailedAttempt(
         success: false,
         error: "Cannot retry: original audit event not found",
         attemptId,
+        outcome: "failed",
+        verified: true,
       };
     }
 
@@ -1161,11 +1239,15 @@ export async function retryFailedAttempt(
     success: false,
     error: "Unknown submission type",
     attemptId,
+    outcome: "failed",
+    verified: true,
   };
 }
 
 /**
  * Lists failed transaction attempts eligible for retry for a group.
+ * Attempts whose outcome is still unknown are excluded: they must be verified
+ * on-chain before a retry can be considered safe.
  */
 export async function getRetryableAttempts(
   supabase: SupabaseClientLike,
@@ -1188,6 +1270,9 @@ export async function getRetryableAttempts(
     return [];
   }
 
-  // Filter to only include attempts that haven't exceeded max_attempts
-  return (data || []).filter((attempt: any) => attempt.attempt_count < attempt.max_attempts);
+  return (data || []).filter(
+    (attempt: any) =>
+      attempt.attempt_count < attempt.max_attempts &&
+      !UNKNOWN_OUTCOME_ERROR_TYPES.includes(attempt.last_error_type),
+  );
 }

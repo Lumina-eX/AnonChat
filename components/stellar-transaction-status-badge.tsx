@@ -13,6 +13,7 @@ import {
   CheckCircle2,
   XCircle,
   Clock,
+  HelpCircle,
   Loader2,
   Wallet,
   Send,
@@ -66,6 +67,11 @@ export function StellarTransactionStatusBadge({
       icon: <Loader2 className={cn(iconSize, "animate-spin")} />,
       containerClass: "bg-sky-500/15 border-sky-500/30 text-sky-400",
       textClass: "text-sky-400",
+    },
+    unknown_outcome: {
+      icon: <HelpCircle className={iconSize} />,
+      containerClass: "bg-amber-500/15 border-amber-500/30 text-amber-400",
+      textClass: "text-amber-400",
     },
     confirmed: {
       icon: <CheckCircle2 className={iconSize} />,
