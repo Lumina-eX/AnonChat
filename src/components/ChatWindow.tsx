@@ -143,6 +143,7 @@ export const ChatWindow: React.FC<Props> = ({
         isOpen={isPanelOpen}
         onClose={() => setIsPanelOpen(false)}
         roomName={currentRoomName}
+        groupId={roomId}
       />
     </div>
   );

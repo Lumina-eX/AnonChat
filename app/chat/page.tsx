@@ -67,6 +67,7 @@ import {
 import { StellarNetworkStatus } from "@/components/stellar-network-status";
 import { handleRovingKeyDown, useFocusTrap, useMediaQuery } from "@/lib/a11y";
 import { WalletNetworkWarning } from "@/components/wallet-network-warning";
+import { GroupSettingsPanel } from "@/src/components/GroupSettingsPanel";
 
 type ChatPreview = {
   id: string;
@@ -76,6 +77,8 @@ type ChatPreview = {
   lastSeen: string;
   unreadCount: number;
   status: PresenceStatus;
+  isMuted: boolean;
+  mutedUntil: string | null;
 };
 
 /** Reason a URL-specified group could not be opened. */
@@ -90,6 +93,8 @@ interface DBRoom {
   created_at: string;
   address?: string;
   unread_count?: number;
+  notifications_muted?: boolean;
+  notifications_muted_until?: string | null;
 }
 
 interface DBMessage {
@@ -140,6 +145,7 @@ function ChatPageInner() {
   const [replyingToMessage, setReplyingToMessage] = useState<ChatMessage | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const [roomMembersOpen, setRoomMembersOpen] = useState(false);
+  const [groupSettingsOpen, setGroupSettingsOpen] = useState(false);
   const [forwardMessageId, setForwardMessageId] = useState<string | null>(
     null,
   );
@@ -205,6 +211,17 @@ function ChatPageInner() {
     if (announceTimerRef.current) clearTimeout(announceTimerRef.current);
     announceTimerRef.current = setTimeout(() => setAnnouncement(text), 100);
   }, []);
+
+  const handleNotificationMuteChange = useCallback(
+    (groupId: string, isMuted: boolean, mutedUntil: string | null) => {
+      setChats((current) =>
+        current.map((chat) =>
+          chat.id === groupId ? { ...chat, isMuted, mutedUntil } : chat,
+        ),
+      );
+    },
+    [],
+  );
 
   useEffect(() => {
     return () => {
@@ -459,6 +476,8 @@ function ChatPageInner() {
             address: room.address || room.id,
             unreadCount: room.unread_count || 0,
             status: (room.unread_count || 0) > 0 ? "online" : "recently_active",
+            isMuted: room.notifications_muted === true,
+            mutedUntil: room.notifications_muted_until ?? null,
             lastMessage: preview.lastMessage,
             lastSeen: preview.lastSeen,
           } satisfies ChatPreview;
@@ -968,6 +987,30 @@ function ChatPageInner() {
     [chats, selectedChatId],
   );
 
+  useEffect(() => {
+    const expirations = chats
+      .flatMap((chat) =>
+        chat.isMuted && chat.mutedUntil ? [Date.parse(chat.mutedUntil)] : [],
+      )
+      .filter((expiration) => Number.isFinite(expiration) && expiration > Date.now());
+    if (expirations.length === 0) return;
+
+    const timer = setTimeout(() => {
+      const now = Date.now();
+      setChats((current) =>
+        current.map((chat) =>
+          chat.isMuted &&
+          chat.mutedUntil &&
+          Date.parse(chat.mutedUntil) <= now
+            ? { ...chat, isMuted: false, mutedUntil: null }
+            : chat,
+        ),
+      );
+    }, Math.min(Math.min(...expirations) - Date.now(), 2_147_483_647));
+
+    return () => clearTimeout(timer);
+  }, [chats]);
+
   const messages = selectedChat ? messagesByChat[selectedChat.id] || [] : [];
 
   // Filter messages by search query (client-side, over loaded messages)
@@ -1217,6 +1260,11 @@ function ChatPageInner() {
                                   >
                                     {chat.name}
                                   </p>
+                                  {chat.isMuted && (
+                                    <span className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                      Notifications muted
+                                    </span>
+                                  )}
                                   <GroupVerificationBadge
                                     groupId={chat.id}
                                     showLabel={false}
@@ -1383,6 +1431,15 @@ function ChatPageInner() {
                         >
                           <ScrollText className="h-3.5 w-3.5" aria-hidden="true" />
                           Audit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGroupSettingsOpen(true)}
+                          aria-haspopup="dialog"
+                          aria-label={`Notification settings for ${selectedChat.name}`}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted/40"
+                        >
+                          {selectedChat.isMuted ? "Muted" : "Notifications"}
                         </button>
                         <button
                           type="button"
@@ -1856,6 +1913,13 @@ function ChatPageInner() {
           </div>
         </nav>
       </main>
+      <GroupSettingsPanel
+        isOpen={groupSettingsOpen}
+        onClose={() => setGroupSettingsOpen(false)}
+        roomName={selectedChat?.name ?? ""}
+        groupId={selectedChat?.id}
+        onMutedChange={handleNotificationMuteChange}
+      />
       <Footer />
     </div>
   );

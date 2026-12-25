@@ -21,6 +21,7 @@ import { insertRoomActivity } from "@/lib/activity/room-activity";
 import { type SupabaseClient } from "@supabase/supabase-js";
 import { persistGroupTransactionMemo } from "@/lib/blockchain/memo-store";
 import { createHash } from "crypto";
+import { isGroupNotificationMuteActive } from "@/lib/notifications/group-preferences";
 
 export async function GET(request: NextRequest) {
   try {
@@ -48,10 +49,35 @@ export async function GET(request: NextRequest) {
 
       if (error) throw error;
 
+      const { data: preferences, error: preferencesError } = await supabase
+        .from("group_notification_preferences")
+        .select("group_id, muted_until")
+        .eq("user_id", user.id);
+
+      if (preferencesError) throw preferencesError;
+      const mutedUntilByGroup = new Map<string, string | null>(
+        (preferences ?? []).map(
+          (preference): [string, string | null] => [
+            preference.group_id,
+            preference.muted_until,
+          ],
+        ),
+      );
+      const now = Date.now();
+
       // map unread_count from nested user_room_unreads if present
       const mapped = (data || []).map((r: any) => ({
         ...r,
         unread_count: r.user_room_unreads?.[0]?.unread_count ?? 0,
+        notifications_muted:
+          mutedUntilByGroup.has(r.id) &&
+          isGroupNotificationMuteActive(mutedUntilByGroup.get(r.id), now),
+        notifications_muted_until: isGroupNotificationMuteActive(
+          mutedUntilByGroup.get(r.id),
+          now,
+        )
+          ? mutedUntilByGroup.get(r.id) ?? null
+          : null,
       }));
 
       return NextResponse.json({ rooms: mapped });
