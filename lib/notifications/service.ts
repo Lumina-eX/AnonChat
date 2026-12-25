@@ -1,5 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { pushNotificationRealtime } from "@/lib/notifications/dispatch";
+import { isGroupNotificationMuted } from "@/lib/notifications/group-preferences";
+import { createAdminClient } from "@/lib/supabase/server";
 export { pushMemberRemovalRealtime } from "@/lib/notifications/dispatch";
 import type {
   CreateNotificationInput,
@@ -10,12 +12,37 @@ export interface CreateNotificationResult {
   notification: NotificationRecord | null;
   delivered: boolean;
   deliveryError: string | null;
+  suppressed?: boolean;
 }
 
 export async function createNotification(
   supabase: SupabaseClient,
   input: CreateNotificationInput,
 ): Promise<CreateNotificationResult> {
+  if (input.groupId) {
+    try {
+      if (await isGroupNotificationMuted(
+        createAdminClient(),
+        input.userId,
+        input.groupId,
+      )) {
+        return {
+          notification: null,
+          delivered: false,
+          deliveryError: null,
+          suppressed: true,
+        };
+      }
+    } catch (error) {
+      console.error("[notifications] failed to check group mute preference:", error);
+      return {
+        notification: null,
+        delivered: false,
+        deliveryError: "Could not verify group notification preferences",
+      };
+    }
+  }
+
   const { data, error } = await supabase
     .from("notifications")
     .insert({

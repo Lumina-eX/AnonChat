@@ -1,8 +1,11 @@
 import type { NotificationRecord } from "@/types/notifications";
+import { createAdminClient } from "@/lib/supabase/server";
+import { isGroupNotificationMuted } from "@/lib/notifications/group-preferences";
 
 export interface RealtimeDispatchResult {
   delivered: boolean;
   error: string | null;
+  suppressed?: boolean;
 }
 
 /**
@@ -54,16 +57,27 @@ export function pushNotificationRealtime(
   return postRealtimeEvent(userId, { type: "notification", payload: notification });
 }
 
-export function pushMemberRemovalRealtime(
+export async function pushMemberRemovalRealtime(
   userId: string,
   groupId: string,
   payload: { targetWallet: string; removedBy: string },
 ): Promise<RealtimeDispatchResult> {
-  return postRealtimeEvent(userId, {
-    type: "member_removed",
-    payload: {
-      groupId,
-      ...payload,
-    },
-  });
+  try {
+    if (await isGroupNotificationMuted(createAdminClient(), userId, groupId)) {
+      return { delivered: false, error: null, suppressed: true };
+    }
+    return await postRealtimeEvent(userId, {
+      type: "member_removed",
+      payload: {
+        groupId,
+        ...payload,
+      },
+    });
+  } catch (error) {
+    console.error("[notifications] failed to check group mute preference:", error);
+    return {
+      delivered: false,
+      error: "Could not verify group notification preferences",
+    };
+  }
 }
