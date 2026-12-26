@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { Message, MessageStatus } from '../types/message';
+import type { MessageHistoryCursor } from '../../lib/messages/history-cursor';
 
 interface UseMessagesOptions {
   roomId?: string;
@@ -7,7 +8,7 @@ interface UseMessagesOptions {
 }
 
 interface PaginationState {
-  offset: number;
+  cursor: MessageHistoryCursor | null;
   hasMore: boolean;
 }
 
@@ -18,7 +19,7 @@ export function useMessages(options: UseMessagesOptions = {}) {
   const [isLoadingMore, setIsLoadingMore] = useState(false);
 
   // Use refs to prevent race conditions and stale closures
-  const paginationRef = useRef<PaginationState>({ offset: 0, hasMore: true });
+  const paginationRef = useRef<PaginationState>({ cursor: null, hasMore: true });
   const loadingRef = useRef(false);
   const firstMessageIdRef = useRef<string | null>(null);
 
@@ -26,13 +27,13 @@ export function useMessages(options: UseMessagesOptions = {}) {
   useEffect(() => {
     if (roomId) {
       // Reset pagination state
-      paginationRef.current = { offset: 0, hasMore: true };
+      paginationRef.current = { cursor: null, hasMore: true };
       firstMessageIdRef.current = null;
-      loadMessages(0, true);
+      loadMessages(null, true);
     }
   }, [roomId]);
 
-  const loadMessages = useCallback(async (currentOffset: number, isInitial = false) => {
+  const loadMessages = useCallback(async (cursor: MessageHistoryCursor | null, isInitial = false) => {
     if (!roomId) return;
 
     // Prevent concurrent requests
@@ -46,9 +47,15 @@ export function useMessages(options: UseMessagesOptions = {}) {
     }
 
     try {
-      const response = await fetch(
-        `/api/messages?room_id=${encodeURIComponent(roomId)}&limit=${pageSize}&offset=${currentOffset}`
-      );
+      const params = new URLSearchParams({
+        room_id: roomId,
+        limit: String(pageSize),
+      });
+      if (cursor) {
+        params.set('before_created_at', cursor.created_at);
+        params.set('before_id', cursor.id);
+      }
+      const response = await fetch(`/api/messages?${params.toString()}`);
 
       if (!response.ok) {
         throw new Error('Failed to fetch messages');
@@ -81,17 +88,16 @@ export function useMessages(options: UseMessagesOptions = {}) {
 
         // Track first message ID for scroll restoration
         if (newMessages.length > 0 && transformedMessages.length > 0) {
-          firstMessageIdRef.current = transformedMessages[transformedMessages.length - 1]?.id || null;
+          firstMessageIdRef.current = newMessages[0]?.id || null;
         }
 
         return newMessages;
       });
 
       // Update pagination state
-      const hasMoreMessages = fetchedMessages.length === pageSize;
       paginationRef.current = {
-        offset: currentOffset + fetchedMessages.length,
-        hasMore: hasMoreMessages,
+        cursor: data.next_cursor ?? null,
+        hasMore: Boolean(data.has_more),
       };
     } catch (error) {
       console.error('Error loading messages:', error);
@@ -107,7 +113,7 @@ export function useMessages(options: UseMessagesOptions = {}) {
     // Prevent loading if already loading or no more messages
     if (loadingRef.current || !paginationRef.current.hasMore) return;
 
-    loadMessages(paginationRef.current.offset, false);
+    loadMessages(paginationRef.current.cursor, false);
   }, [loadMessages]);
 
   const addMessage = useCallback((msg: Omit<Message, 'id' | 'timestamp'>) => {

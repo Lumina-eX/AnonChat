@@ -167,4 +167,41 @@ describe("ChatMessageBubble Component", () => {
       }
     });
   });
+
+  it("shows the Edited indicator only when editedAt is set", () => {
+    const { rerender } = render(<ChatMessageBubble message={baseMessage} />);
+    expect(screen.queryByText("Edited")).toBeNull();
+
+    const editedAt = "2026-12-20T10:02:00.000Z";
+    rerender(<ChatMessageBubble message={{ ...baseMessage, author: "them", editedAt }} />);
+    const indicator = screen.getByText("Edited").parentElement!;
+    expect(indicator.getAttribute("title")).toBe(new Date(editedAt).toLocaleString());
+    expect(screen.getByText(`Edited at ${new Date(editedAt).toLocaleString()}`)).toBeDefined();
+  });
+
+  it("offers the edit history action only for own messages with stored revisions", () => {
+    const onShowHistory = vi.fn();
+    const edited: ChatMessage = { ...baseMessage, editedAt: "2026-12-20T10:02:00.000Z", revisionCount: 2 };
+
+    const { rerender } = render(<ChatMessageBubble message={edited} onShowHistory={onShowHistory} />);
+    fireEvent.click(screen.getByRole("button", { name: "View edit history" }));
+    expect(onShowHistory).toHaveBeenCalledWith(edited);
+
+    rerender(<ChatMessageBubble message={{ ...edited, revisionCount: 0 }} onShowHistory={onShowHistory} />);
+    expect(screen.queryByRole("button", { name: "View edit history" })).toBeNull();
+
+    rerender(<ChatMessageBubble message={edited} />);
+    expect(screen.queryByRole("button", { name: "View edit history" })).toBeNull();
+  });
+
+  it("does not offer the edit history action on other people's messages", () => {
+    render(
+      <ChatMessageBubble
+        message={{ ...baseMessage, author: "them", editedAt: "2026-12-20T10:02:00.000Z", revisionCount: 3 }}
+        onShowHistory={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Edited")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "View edit history" })).toBeNull();
+  });
 });

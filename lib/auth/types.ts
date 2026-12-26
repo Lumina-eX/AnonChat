@@ -45,8 +45,8 @@ export interface User {
 /**
  * Request body for POST /api/auth/nonce
  * 
- * Requests a cryptographically random nonce for wallet authentication.
- * The nonce is valid for 5 minutes and can be used once.
+ * Requests a one-time challenge for wallet authentication. The lifetime is
+ * WALLET_CHALLENGE_TTL_SECONDS (default 300) and it can be used once.
  */
 export interface NonceRequest {
   /** Stellar public key (56 characters, starts with 'G') */
@@ -59,9 +59,27 @@ export interface NonceRequest {
  * Returns a time-limited nonce that must be signed by the wallet's private key.
  */
 export interface NonceResponse {
-  /** Nonce string in format "anonchat:{timestamp}:{uuid}" */
+  /**
+   * The exact string to sign, in format
+   * "anonchat:v2:{issuedAtMs}:{expiresAtMs}:{uuid}". Both timestamps are set
+   * by the server and covered by the signature.
+   */
   nonce: string;
+  /** Issue time, ISO 8601 */
+  issuedAt: string;
+  /** Expiry time, ISO 8601 */
+  expiresAt: string;
 }
+
+/**
+ * Stable error codes for rejected wallet challenges (HTTP 401).
+ */
+export type ChallengeErrorCode =
+  | "CHALLENGE_NOT_FOUND"
+  | "CHALLENGE_EXPIRED"
+  | "CHALLENGE_FUTURE_DATED"
+  | "CHALLENGE_ALREADY_USED"
+  | "CHALLENGE_INVALID";
 
 /**
  * Request body for POST /api/auth/wallet-login
@@ -102,6 +120,8 @@ export interface WalletLoginResponse {
 export interface ErrorResponse {
   /** Human-readable error message */
   error: string;
+  /** Stable machine-readable code, when available (challenge and signature errors) */
+  code?: ChallengeErrorCode | "SIGNATURE_INVALID";
 }
 /**
  * Request body for routes protected by signed message verification middleware.

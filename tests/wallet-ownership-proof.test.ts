@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-// Mock stellar-verify primitives (consumeNonce + verifyWalletSignature)
-vi.mock("@/lib/auth/stellar-verify", () => ({
+// Mock stellar-verify primitives (consumeChallenge + verifyWalletSignature)
+vi.mock("@/lib/auth/stellar-verify", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/auth/stellar-verify")>()),
   consumeNonce: vi.fn(),
+  consumeChallenge: vi.fn(),
   verifyWalletSignature: vi.fn(),
   generateNonce: vi.fn(),
 }));
@@ -12,11 +14,11 @@ vi.mock("@/lib/blockchain/audit", () => ({
   recordGroupAuditEvent: vi.fn(),
 }));
 
-import { consumeNonce, verifyWalletSignature } from "@/lib/auth/stellar-verify";
+import { consumeChallenge, verifyWalletSignature } from "@/lib/auth/stellar-verify";
 import { recordGroupAuditEvent } from "@/lib/blockchain/audit";
 import { verifyWalletAuthorization } from "@/lib/auth/wallet-authorization";
 
-const consumeNonceMock = consumeNonce as unknown as ReturnType<typeof vi.fn>;
+const consumeChallengeMock = consumeChallenge as unknown as ReturnType<typeof vi.fn>;
 const verifySigMock = verifyWalletSignature as unknown as ReturnType<typeof vi.fn>;
 const recordAuditMock = recordGroupAuditEvent as unknown as ReturnType<typeof vi.fn>;
 
@@ -28,7 +30,12 @@ describe("verifyWalletAuthorization audit trail", () => {
   });
 
   it("records a wallet_verified audit event on success", async () => {
-    consumeNonceMock.mockResolvedValue("anonchat:123:test-nonce");
+    consumeChallengeMock.mockResolvedValue({
+      ok: true,
+      challenge: "anonchat:123:test-nonce",
+      issuedAt: 0,
+      expiresAt: 0,
+    });
     verifySigMock.mockReturnValue(true);
     recordAuditMock.mockResolvedValue({ eventId: "evt-1" });
 
@@ -55,7 +62,12 @@ describe("verifyWalletAuthorization audit trail", () => {
   });
 
   it("does not record audit events when no groupId is provided", async () => {
-    consumeNonceMock.mockResolvedValue("anonchat:123:test-nonce");
+    consumeChallengeMock.mockResolvedValue({
+      ok: true,
+      challenge: "anonchat:123:test-nonce",
+      issuedAt: 0,
+      expiresAt: 0,
+    });
     verifySigMock.mockReturnValue(true);
 
     const result = await verifyWalletAuthorization(
@@ -68,7 +80,12 @@ describe("verifyWalletAuthorization audit trail", () => {
   });
 
   it("records a wallet_verification_failed event on signature mismatch", async () => {
-    consumeNonceMock.mockResolvedValue("anonchat:123:test-nonce");
+    consumeChallengeMock.mockResolvedValue({
+      ok: true,
+      challenge: "anonchat:123:test-nonce",
+      issuedAt: 0,
+      expiresAt: 0,
+    });
     verifySigMock.mockReturnValue(false);
     recordAuditMock.mockResolvedValue(null);
 
@@ -92,7 +109,7 @@ describe("verifyWalletAuthorization audit trail", () => {
   });
 
   it("records a wallet_verification_failed event when nonce is missing/expired", async () => {
-    consumeNonceMock.mockResolvedValue(null);
+    consumeChallengeMock.mockResolvedValue({ ok: false, code: "CHALLENGE_NOT_FOUND" });
 
     const supabase = {};
     const result = await verifyWalletAuthorization(

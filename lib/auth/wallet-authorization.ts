@@ -11,7 +11,12 @@
  */
 
 import { NextResponse } from "next/server";
-import { consumeNonce, verifyWalletSignature } from "@/lib/auth/stellar-verify";
+import {
+  CHALLENGE_ERROR_MESSAGES,
+  consumeChallenge,
+  verifyWalletSignature,
+} from "@/lib/auth/stellar-verify";
+import type { ChallengeErrorCode } from "@/lib/auth/types";
 import { validateWalletAddressWithMessage } from "@/lib/auth/validation";
 import { recordGroupAuditEvent } from "@/lib/blockchain/audit";
 
@@ -27,6 +32,14 @@ export interface WalletAuthPayload {
 export interface WalletAuditContext {
   supabase: any;
   groupId?: string;
+}
+
+/** Keeps this module's existing "not found" wording; other codes share the login messages. */
+function challengeErrorMessage(code: ChallengeErrorCode): string {
+  if (code === "CHALLENGE_NOT_FOUND") {
+    return "Nonce not found or expired. Request a new nonce first.";
+  }
+  return CHALLENGE_ERROR_MESSAGES[code];
 }
 
 /**
@@ -89,40 +102,35 @@ export async function verifyWalletAuthorization(
     };
   }
 
-  const nonce = await consumeNonce(address);
-  if (!nonce) {
+  const consumed = await consumeChallenge(address);
+  if (!consumed.ok) {
+    const message = challengeErrorMessage(consumed.code);
     console.warn(
-      `${logPrefix} nonce missing or expired for wallet: ${address.substring(0, 8)}...`,
+      `${logPrefix} challenge rejected (${consumed.code}) for wallet: ${address.substring(0, 8)}...`,
     );
-    await recordAudit(
-      "wallet_verification_failed",
-      "Nonce not found or expired. Request a new nonce first.",
-    );
+    await recordAudit("wallet_verification_failed", `${consumed.code}: ${message}`);
     return {
       ok: false,
       response: NextResponse.json(
-        { error: "Nonce not found or expired. Request a new nonce first." },
+        { error: message, code: consumed.code },
         { status: 401 },
       ),
     };
   }
+  const nonce = consumed.challenge;
 
   const isValid = verifyWalletSignature(address, nonce, signature);
   if (!isValid) {
+    const message =
+      "Signature verification failed. Wallet ownership could not be proved.";
     console.warn(
       `${logPrefix} signature verification failed for wallet: ${address.substring(0, 8)}...`,
     );
-    await recordAudit(
-      "wallet_verification_failed",
-      "Signature verification failed. Wallet ownership could not be proved.",
-    );
+    await recordAudit("wallet_verification_failed", `SIGNATURE_INVALID: ${message}`);
     return {
       ok: false,
       response: NextResponse.json(
-        {
-          error:
-            "Signature verification failed. Wallet ownership could not be proved.",
-        },
+        { error: message, code: "SIGNATURE_INVALID" },
         { status: 401 },
       ),
     };

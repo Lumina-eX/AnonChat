@@ -24,6 +24,7 @@ import {
   ForwardMessageDialog,
   type ForwardedMessage,
 } from "@/components/forward-message-dialog";
+import { MessageHistoryDialog } from "@/components/message-history-dialog";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import toast from "react-hot-toast";
 import ConnectWallet from "@/components/wallet-connector";
@@ -63,6 +64,7 @@ import {
   X,
   ShieldCheck,
   Reply,
+  History,
 } from "lucide-react";
 import { StellarNetworkStatus } from "@/components/stellar-network-status";
 import { handleRovingKeyDown, useFocusTrap, useMediaQuery } from "@/lib/a11y";
@@ -109,6 +111,8 @@ interface DBMessage {
   };
   is_forwarded?: boolean | null;
   forwarded_original_created_at?: string | null;
+  edited_at?: string | null;
+  revision_count?: number | null;
 }
 
 /** Debounce before a composer edit is written to the draft store. */
@@ -143,6 +147,9 @@ function ChatPageInner() {
   const [forwardMessageId, setForwardMessageId] = useState<string | null>(
     null,
   );
+  const [historyMessage, setHistoryMessage] = useState<ChatMessage | null>(
+    null,
+  );
   const [memberPanelMobileOpen, setMemberPanelMobileOpen] = useState(false);
   const [auditTrailOpen, setAuditTrailOpen] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -167,7 +174,9 @@ function ChatPageInner() {
   >({});
   
   // Pagination state per room
-  const [messageOffsets, setMessageOffsets] = useState<Record<string, number>>({});
+  const [messageCursors, setMessageCursors] = useState<
+    Record<string, { created_at: string; id: string } | null>
+  >({});
   const [hasMoreMessages, setHasMoreMessages] = useState<Record<string, boolean>>({});
   const [isLoadingMoreMessages, setIsLoadingMoreMessages] = useState<Record<string, boolean>>({});
   const [isLoadingMessagesByRoom, setIsLoadingMessagesByRoom] = useState<
@@ -380,6 +389,8 @@ function ChatPageInner() {
         senderName: message.profiles?.display_name,
         isForwarded: Boolean(message.is_forwarded),
         forwardedOriginalAt: message.forwarded_original_created_at ?? null,
+        editedAt: message.edited_at ?? null,
+        revisionCount: message.revision_count ?? 0,
       };
     },
     [currentUser?.id],
@@ -397,7 +408,7 @@ function ChatPageInner() {
   const fetchRoomLastMessagePreview = useCallback(async (roomId: string) => {
     try {
       const response = await fetch(
-        `/api/messages?room_id=${encodeURIComponent(roomId)}&limit=1&offset=0`,
+        `/api/messages?room_id=${encodeURIComponent(roomId)}&limit=1`,
       );
       if (!response.ok) {
         return {
@@ -532,12 +543,16 @@ function ChatPageInner() {
   }, [fetchRoomLastMessagePreview, searchParams, router]);
 
   const fetchMessagesForRoom = useCallback(
-    async (roomId: string, offset = 0, append = false) => {
+    async (
+      roomId: string,
+      cursor?: { created_at: string; id: string } | null,
+      append = false,
+    ) => {
       // Prevent concurrent requests for the same room
       if (loadingRef.current[roomId]) return;
       
       loadingRef.current[roomId] = true;
-      if (offset === 0) {
+      if (!append) {
         setIsLoadingMessagesByRoom((prev) => ({ ...prev, [roomId]: true }));
       } else {
         setIsLoadingMoreMessages((prev) => ({ ...prev, [roomId]: true }));
@@ -545,9 +560,15 @@ function ChatPageInner() {
       
       try {
         const pageSize = 50;
-        const response = await fetch(
-          `/api/messages?room_id=${encodeURIComponent(roomId)}&limit=${pageSize}&offset=${offset}`,
-        );
+        const params = new URLSearchParams({
+          room_id: roomId,
+          limit: String(pageSize),
+        });
+        if (cursor) {
+          params.set("before_created_at", cursor.created_at);
+          params.set("before_id", cursor.id);
+        }
+        const response = await fetch(`/api/messages?${params.toString()}`);
         const data = await response.json();
         if (!response.ok || data.error) {
           throw new Error(data.error || "Failed to fetch messages");
@@ -579,14 +600,14 @@ function ChatPageInner() {
           [roomId]: append ? [...parsed, ...(prev[roomId] || [])] : parsed,
         }));
 
-        setMessageOffsets((prev) => ({
+        setMessageCursors((prev) => ({
           ...prev,
-          [roomId]: offset + fetchedMessages.length,
+          [roomId]: data.next_cursor ?? null,
         }));
 
         setHasMoreMessages((prev) => ({
           ...prev,
-          [roomId]: fetchedMessages.length === pageSize,
+          [roomId]: Boolean(data.has_more),
         }));
       } catch (error) {
         console.error("Failed to fetch messages", error);
@@ -616,10 +637,11 @@ function ChatPageInner() {
         return;
       }
       
-      const currentOffset = messageOffsets[roomId] || 0;
-      await fetchMessagesForRoom(roomId, currentOffset, true);
+      const cursor = messageCursors[roomId];
+      if (!cursor) return;
+      await fetchMessagesForRoom(roomId, cursor, true);
     },
-    [isLoadingMoreMessages, hasMoreMessages, messageOffsets, fetchMessagesForRoom],
+    [isLoadingMoreMessages, hasMoreMessages, messageCursors, fetchMessagesForRoom],
   );
 
   const fetchMemberCount = useCallback(async (roomId: string) => {
@@ -901,6 +923,8 @@ function ChatPageInner() {
       if (event.key === "Escape") {
         // The forward dialog (Radix) handles its own Escape.
         if (forwardMessageId) return;
+        // So does the edit history dialog.
+        if (historyMessage) return;
         if (replyingToMessage) {
           setReplyingToMessage(null);
         } else if (roomMembersOpen) {
@@ -913,10 +937,14 @@ function ChatPageInner() {
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [forwardMessageId, roomMembersOpen, mobileSidebarOpen, replyingToMessage]);
+  }, [forwardMessageId, historyMessage, roomMembersOpen, mobileSidebarOpen, replyingToMessage]);
 
   const handleForwardMessage = useCallback((message: ChatMessage) => {
     setForwardMessageId(message.id);
+  }, []);
+
+  const handleShowHistory = useCallback((message: ChatMessage) => {
+    setHistoryMessage(message);
   }, []);
 
   const handleMessageForwarded = useCallback(
@@ -1613,6 +1641,7 @@ function ChatPageInner() {
                                   onReply={handleReplyToMessage}
                                   onJumpToMessage={handleScrollToMessage}
                                   onForward={handleForwardMessage}
+                                  onShowHistory={handleShowHistory}
                                 />
                               </div>
                             </ContextMenu.Trigger>
@@ -1636,6 +1665,14 @@ function ChatPageInner() {
                                 >
                                   <Copy className="h-4 w-4" /> Copy text
                                 </ContextMenu.Item>
+                                {message.author === "me" && (message.revisionCount ?? 0) > 0 && (
+                                  <ContextMenu.Item
+                                    onSelect={() => handleShowHistory(message)}
+                                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 outline-none data-[highlighted]:bg-muted/60"
+                                  >
+                                    <History className="h-4 w-4" /> View edit history
+                                  </ContextMenu.Item>
+                                )}
                               </ContextMenu.Content>
                             </ContextMenu.Portal>
                           </ContextMenu.Root>
@@ -1796,6 +1833,12 @@ function ChatPageInner() {
                       if (!open) setForwardMessageId(null);
                     }}
                     onForwarded={handleMessageForwarded}
+                  />
+                  <MessageHistoryDialog
+                    message={historyMessage}
+                    onOpenChange={(open) => {
+                      if (!open) setHistoryMessage(null);
+                    }}
                   />
                   <GroupAuditDialog
                     groupId={selectedChat.id}

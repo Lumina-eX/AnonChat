@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils";
 import { LinkifiedText } from "@/components/linkified-text";
 import { LinkPreviewCard } from "@/components/link-preview-card";
 import { getPreviewCandidates } from "@/lib/link-preview/urls";
-import { Forward, Pin, Reply } from "lucide-react";
+import { Forward, History, Pin, Reply } from "lucide-react";
 
 export type Reaction = {
   emoji: string;
@@ -29,6 +29,10 @@ export type ChatMessage = {
   senderName?: string;
   isForwarded?: boolean;
   forwardedOriginalAt?: string | null;
+  /** When the text was last edited; drives the "Edited" indicator. */
+  editedAt?: string | null;
+  /** Number of stored previous versions (see message edit history). */
+  revisionCount?: number;
 };
 
 interface ChatMessageBubbleProps {
@@ -45,6 +49,7 @@ interface ChatMessageBubbleProps {
   onForward?: (message: ChatMessage) => void;
   /** Show a link preview card for the first safe URL. Defaults to true. */
   enableLinkPreviews?: boolean;
+  onShowHistory?: (message: ChatMessage) => void;
 }
 
 // A lightweight set of emojis for quick reactions
@@ -80,6 +85,7 @@ export function ChatMessageBubble({
   onJumpToMessage,
   onForward,
   enableLinkPreviews = true,
+  onShowHistory,
 }: ChatMessageBubbleProps) {
   const isMe = message.author === "me";
   const previewUrl =
@@ -156,6 +162,18 @@ export function ChatMessageBubble({
           >
             <Forward className="h-3.5 w-3.5" />
             <span className="text-[11px] font-medium hidden sm:inline">Forward</span>
+          </button>
+        )}
+        {isMe && (message.revisionCount ?? 0) > 0 && onShowHistory && (
+          <button
+            type="button"
+            onClick={() => onShowHistory(message)}
+            className="p-1 px-1.5 hover:bg-muted rounded-full text-xs text-muted-foreground hover:text-foreground transition-all flex items-center gap-1"
+            title="View edit history"
+            aria-label="View edit history"
+          >
+            <History className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="text-[11px] font-medium hidden sm:inline" aria-hidden="true">History</span>
           </button>
         )}
       </div>
@@ -307,6 +325,12 @@ export function ChatMessageBubble({
       {/* Timestamp & Status */}
       <div className="mt-1 flex items-center gap-1 text-[10px] text-muted-foreground">
         <time>{message.time}</time>
+        {message.editedAt && (
+          <span title={new Date(message.editedAt).toLocaleString()}>
+            <span aria-hidden="true">Edited</span>
+            <span className="sr-only">Edited at {new Date(message.editedAt).toLocaleString()}</span>
+          </span>
+        )}
         {isMe && (
           <>
             <span aria-hidden="true">{message.status === "sending" ? "..." : "✓✓"}</span>
