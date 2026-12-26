@@ -18,7 +18,8 @@ import {
 } from "@/lib/stellar/network-config";
 
 export interface StellarConfig {
-  network: "testnet" | "mainnet";
+  network: StellarEnvironment;
+  networkPassphrase: string;
   sourceSecret: string;
   horizonUrl: string;
   transactionTimeout: number;
@@ -37,12 +38,6 @@ export function loadStellarConfig(): StellarConfig | null {
     return null;
   }
 
-  // The centralized config supports "local" as a third environment.
-  // Legacy services only understand "testnet" | "mainnet", so we map local → testnet
-  // for Horizon/SDK purposes (local nodes behave like a private testnet).
-  const network: "testnet" | "mainnet" =
-    resolved.environment === "mainnet" ? "mainnet" : "testnet";
-
   if (!resolved.sourceSecret) {
     // Source secret is required for transaction signing
     logBlockchainOperation("warn", "STELLAR_SOURCE_SECRET is not set", {
@@ -53,7 +48,8 @@ export function loadStellarConfig(): StellarConfig | null {
   }
 
   return {
-    network,
+    network: resolved.environment,
+    networkPassphrase: resolved.networkPassphrase,
     sourceSecret: resolved.sourceSecret,
     horizonUrl: resolved.horizonUrl,
     transactionTimeout: resolved.transactionTimeoutMs,
@@ -90,8 +86,7 @@ export function isConfigured(): boolean {
  */
 export function getExplorerUrl(
   txHash: string,
-  network: "testnet" | "mainnet",
+  network: StellarEnvironment,
 ): string {
-  const environment: StellarEnvironment = network === "mainnet" ? "mainnet" : "testnet";
-  return buildExplorerUrl(txHash, environment);
+  return buildExplorerUrl(txHash, network);
 }

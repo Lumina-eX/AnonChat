@@ -19,6 +19,7 @@ export interface StellarTransactionResult {
   /** The audit memo embedded in the Stellar transaction. */
   auditMemo?: string;
   error?: string;
+  retryable?: boolean;
 }
 
 export type AuditEventType =
@@ -44,12 +45,27 @@ export interface StellarTransaction {
   successful: boolean;
   source_account?: string;
   operation_count?: number;
+  operations?: StellarTransactionOperation[];
+  ledgerCloseTime?: string;
+  network?: "local" | "testnet" | "mainnet";
+  networkPassphrase?: string;
+  networkVerified?: boolean;
+  operationsVerified?: boolean;
+}
+
+export interface StellarTransactionOperation {
+  type: string;
+  from: string | null;
+  to: string | null;
+  assetType: string | null;
+  amount: string | null;
 }
 
 export type StellarTransactionVerificationStatus =
   | "successful"
   | "failed"
   | "pending"
+  | "unverifiable"
   | "invalid";
 
 export interface StellarTransactionVerificationResult {
@@ -63,6 +79,16 @@ export interface StellarTransactionVerificationResult {
   error: string | null;
   verifiedAt: string;
   explorerUrl: string | null;
+  actionType: "metadata_hash" | "audit_event" | null;
+  actionReference: string | null;
+  network: "local" | "testnet" | "mainnet" | null;
+  retryable: boolean;
+  ledgerCloseTime: string | null;
+  transactionSuccessful: boolean | null;
+  sourceAccount: string | null;
+  operationCount: number | null;
+  validationDetails: Record<string, boolean | null>;
+  transaction?: StellarTransaction | null;
 }
 
 export interface VerificationResponse {

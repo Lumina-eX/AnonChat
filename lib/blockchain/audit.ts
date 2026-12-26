@@ -7,6 +7,8 @@ import {
 import { getExplorerUrl, loadStellarConfig } from "@/lib/blockchain/stellar-config";
 import { logBlockchainOperation, generateCorrelationId } from "@/lib/blockchain/logger";
 import { verifyStellarTransaction } from "@/lib/blockchain/transaction-verification";
+import { createAdminClient } from "@/lib/supabase/server";
+import type { SupabaseClientLike } from "@/lib/blockchain/stellar-service";
 
 type AuditStatus = "pending" | "submitted" | "failed";
 
@@ -140,19 +142,34 @@ export async function recordGroupAuditEvent({
       eventId,
       eventType,
       transactionHash: result.transactionHash ?? null,
-      status: result.success ? "submitted" : "failed",
+      status: result.success ? "submitted" : result.retryable ? "pending" : "failed",
       explorerUrl: getAuditExplorerUrl(result.transactionHash ?? null),
       error: result.error ?? null,
     };
   }
 
   if (result.success && result.transactionHash) {
+    const submittedAt = new Date().toISOString();
+    const { error: linkError } = await supabase
+      .from("group_audit_events")
+      .update({
+        status: "pending",
+        transaction_hash: result.transactionHash,
+        stellar_memo: result.auditMemo ?? null,
+        submitted_at: submittedAt,
+        error_message: null,
+      })
+      .eq("event_id", eventId);
+    if (linkError) throw linkError;
+
     const verification = await verifyStellarTransaction({
-      supabase,
+      supabase: createAdminClient() as unknown as SupabaseClientLike,
       transactionHash: result.transactionHash,
-      groupActionEventId: eventId,
-      groupId,
-      expectedMemo: result.auditMemo ?? null,
+      expectedAction: {
+        type: "audit_event",
+        groupId,
+        eventId,
+      },
     });
 
     if (!verification.verified) {
@@ -165,22 +182,21 @@ export async function recordGroupAuditEvent({
         error: verification.error ? { type: "VerificationError", message: verification.error } : undefined,
       }, correlationId);
 
-      await supabase
+      const eventStatus = verification.status === "failed" ? "failed" : "pending";
+      const { error: eventUpdateError } = await supabase
         .from("group_audit_events")
         .update({
-          status: "failed",
-          transaction_hash: result.transactionHash,
-          stellar_memo: result.auditMemo ?? null,
-          submitted_at: new Date().toISOString(),
+          status: eventStatus,
           error_message: verification.error ?? "Stellar transaction verification failed",
         })
         .eq("event_id", eventId);
+      if (eventUpdateError) throw eventUpdateError;
 
       return {
         eventId,
         eventType,
         transactionHash: result.transactionHash,
-        status: "failed",
+        status: eventStatus,
         explorerUrl: getAuditExplorerUrl(result.transactionHash),
         error: verification.error ?? "Stellar transaction verification failed",
       };
@@ -244,10 +260,11 @@ export async function recordGroupAuditEvent({
   }
 
   const errorMessage = result.error ?? "Audit transaction failed";
+  const status = result.retryable ? "pending" : "failed";
   await supabase
     .from("group_audit_events")
     .update({
-      status: "failed",
+      status,
       stellar_memo: result.auditMemo ?? null,
       error_message: errorMessage,
     })
@@ -257,7 +274,7 @@ export async function recordGroupAuditEvent({
     eventId,
     eventType,
     transactionHash: null,
-    status: "failed",
+    status,
     explorerUrl: null,
     error: errorMessage,
   };

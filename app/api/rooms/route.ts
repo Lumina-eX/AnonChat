@@ -1,11 +1,13 @@
-import { createClient } from "@/lib/supabase/server";
+import { createAdminClient, createClient } from "@/lib/supabase/server";
 import { type NextRequest, NextResponse } from "next/server";
 import { computeHash } from "@/lib/blockchain/metadata-hash";
 import {
   submitMetadataHash,
   getTransactionExplorerUrl,
   generateIdempotencyKey,
+  type SupabaseClientLike,
 } from "@/lib/blockchain/stellar-service";
+import { verifyStellarTransaction } from "@/lib/blockchain/transaction-verification";
 import { GroupMetadata } from "@/types/blockchain";
 import {
   logBlockchainOperation,
@@ -16,7 +18,6 @@ import {
   evaluateGroupVerification,
   toVerificationRecord,
 } from "@/lib/blockchain/group-verification";
-import { getTransaction } from "@/lib/blockchain/stellar-service";
 import { insertRoomActivity } from "@/lib/activity/room-activity";
 import { type SupabaseClient } from "@supabase/supabase-js";
 import { persistGroupTransactionMemo } from "@/lib/blockchain/memo-store";
@@ -269,16 +270,28 @@ export async function POST(request: NextRequest) {
           correlationId,
         );
 
-        const transaction = await getTransaction(stellarTxHash);
-        const verification = evaluateGroupVerification(
+        const chainVerification = await verifyStellarTransaction({
+          supabase: createAdminClient() as unknown as SupabaseClientLike,
+          transactionHash: stellarTxHash,
+          expectedAction: {
+            type: "metadata_hash",
+            groupId: room.id,
+            metadataHash,
+          },
+        });
+        const baseVerification = evaluateGroupVerification(
           {
             ...room,
             stellar_tx_hash: stellarTxHash,
             metadata_hash: metadataHash,
             memo_group_id: result.memoGroupId ?? null,
           },
-          transaction,
+          chainVerification.verified ? chainVerification.transaction ?? null : null,
         );
+        const verification =
+          chainVerification.verified
+            ? baseVerification
+            : { ...baseVerification, error: chainVerification.error };
 
         const { error: verificationError } = await supabase
           .from("group_verifications")

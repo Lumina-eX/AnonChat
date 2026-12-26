@@ -1,5 +1,10 @@
 import { type SupabaseClient } from "@supabase/supabase-js";
-import { memoMatchesGroup, validateMemoGroupId } from "./memo";
+import {
+  memoMatchesGroup,
+  memoMatchesMetadataAnchor,
+  validateActionMemo,
+  validateMemoGroupId,
+} from "./memo";
 
 export interface GroupMemoMapping {
   groupId: string;
@@ -20,6 +25,7 @@ export async function persistGroupTransactionMemo(
     supabase,
     mapping.groupId,
     mapping.memoGroupId,
+    mapping.txHash,
   );
 
   if (!validation.valid) {
@@ -39,19 +45,16 @@ export async function validateStoredGroupMemo(
   supabase: SupabaseClient,
   groupId: string,
   memoGroupId: string,
+  transactionHash?: string,
 ): Promise<GroupMemoValidationResult> {
-  const validation = validateMemoGroupId(memoGroupId);
-  if (!validation.valid) {
-    return validation;
-  }
-
-  if (!memoMatchesGroup(groupId, memoGroupId)) {
-    return { valid: false, reason: "memo does not match group ID" };
+  const legacyMemoValidation = validateMemoGroupId(memoGroupId);
+  if (!legacyMemoValidation.valid && !validateActionMemo(memoGroupId)) {
+    return { valid: false, reason: "memo format is not supported" };
   }
 
   const { data: room, error } = await supabase
     .from("rooms")
-    .select("id")
+    .select("id, metadata_hash, stellar_tx_hash")
     .eq("id", groupId)
     .maybeSingle();
 
@@ -61,6 +64,22 @@ export async function validateStoredGroupMemo(
 
   if (!room) {
     return { valid: false, reason: "group does not exist" };
+  }
+
+  if (legacyMemoValidation.valid) {
+    if (!memoMatchesGroup(groupId, memoGroupId)) {
+      return { valid: false, reason: "memo does not match group ID" };
+    }
+    return { valid: true };
+  }
+
+  if (
+    typeof room.metadata_hash !== "string" ||
+    typeof room.stellar_tx_hash !== "string" ||
+    (transactionHash && room.stellar_tx_hash.toLowerCase() !== transactionHash.toLowerCase()) ||
+    !memoMatchesMetadataAnchor(groupId, room.metadata_hash, memoGroupId)
+  ) {
+    return { valid: false, reason: "memo does not match the stored metadata anchor" };
   }
 
   return { valid: true };

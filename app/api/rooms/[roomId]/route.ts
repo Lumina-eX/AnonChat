@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
+import { createAdminClient, createClient } from "@/lib/supabase/server";
 import { consumeNonce, verifyWalletSignature } from "@/lib/auth/stellar-verify";
 import { validateRequiredFields, validateStellarAddress } from "@/lib/auth/validation";
 import { requireGroupOwner } from "@/lib/middleware/group-ownership";
@@ -8,7 +8,13 @@ import {
   submitMetadataHash,
   getTransactionExplorerUrl,
   generateIdempotencyKey,
+  type SupabaseClientLike,
 } from "@/lib/blockchain/stellar-service";
+import { verifyStellarTransaction } from "@/lib/blockchain/transaction-verification";
+import {
+  evaluateGroupVerification,
+  toVerificationRecord,
+} from "@/lib/blockchain/group-verification";
 import { GroupMetadata } from "@/types/blockchain";
 import { persistGroupTransactionMemo } from "@/lib/blockchain/memo-store";
 import { type SupabaseClient } from "@supabase/supabase-js";
@@ -234,6 +240,44 @@ export async function PATCH(
       );
     }
 
+    const updatedRoomForVerification = {
+      ...updatedRoom,
+      stellar_tx_hash: stellarTxHash,
+      metadata_hash: metadataHash,
+      memo_group_id: memoGroupId,
+    };
+    const chainVerification =
+      blockchainSubmitted && stellarTxHash && metadataHash
+        ? await verifyStellarTransaction({
+            supabase: createAdminClient() as unknown as SupabaseClientLike,
+            transactionHash: stellarTxHash,
+            expectedAction: {
+              type: "metadata_hash",
+              groupId: roomId,
+              metadataHash,
+            },
+          })
+        : null;
+    const baseVerification = evaluateGroupVerification(
+      updatedRoomForVerification,
+      chainVerification?.verified ? chainVerification.transaction ?? null : null,
+    );
+    const groupVerification =
+      chainVerification && !chainVerification.verified
+        ? { ...baseVerification, error: chainVerification.error }
+        : baseVerification;
+    const { error: verificationRecordError } = await supabase
+      .from("group_verifications")
+      .upsert(toVerificationRecord(roomId, groupVerification), {
+        onConflict: "group_id",
+      });
+    if (verificationRecordError) {
+      logBlockchainOperation("warn", "Failed to sync group verification after metadata update", {
+        groupId: roomId,
+        errorType: "DatabaseError",
+      }, correlationId);
+    }
+
     return NextResponse.json(
       {
         success: true,
@@ -252,6 +296,9 @@ export async function PATCH(
           error: blockchainError,
           isDuplicate,
           attemptId,
+          verified: chainVerification?.verified ?? false,
+          verificationStatus: chainVerification?.status ?? null,
+          retryable: chainVerification?.retryable ?? false,
         },
       },
       { status: 200 },
