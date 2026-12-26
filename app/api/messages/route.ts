@@ -10,6 +10,7 @@ import { getRoomTTL } from "@/lib/ephemeral-cleanup"
 import { type NextRequest, NextResponse } from "next/server"
 import { validateMessage, ValidationErrorType } from "@/lib/middleware/message-validation"
 import { insertMessageIdempotent } from "@/lib/messages/idempotency"
+import { isMessageHistoryCursor } from "@/lib/messages/history-cursor"
 
 export async function GET(request: NextRequest) {
   try {
@@ -17,11 +18,25 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url)
     const roomId = searchParams.get("room_id")
-    const limit = Number.parseInt(searchParams.get("limit") || "50")
-    const offset = Number.parseInt(searchParams.get("offset") || "0")
+    const rawLimit = searchParams.get("limit")
+    const limit = rawLimit === null ? 50 : Number(rawLimit)
+    const rawCursorCreatedAt = searchParams.get("before_created_at")
+    const rawCursorId = searchParams.get("before_id")
+    const cursorParamsPresent = rawCursorCreatedAt !== null || rawCursorId !== null
+    const cursor = cursorParamsPresent
+      ? { created_at: rawCursorCreatedAt, id: rawCursorId }
+      : null
 
     if (!roomId) {
       return NextResponse.json({ error: "room_id is required" }, { status: 400 })
+    }
+
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return NextResponse.json({ error: "limit must be an integer between 1 and 100" }, { status: 400 })
+    }
+
+    if (cursorParamsPresent && !isMessageHistoryCursor(cursor)) {
+      return NextResponse.json({ error: "Invalid message history cursor" }, { status: 400 })
     }
 
     const {
@@ -51,24 +66,47 @@ export async function GET(request: NextRequest) {
     }
 
     const now = new Date().toISOString()
-    const { data, error } = await supabase
+    let query = supabase
       .from("messages")
-      .select("*, profiles(display_name, avatar_url)")
+      .select("id, user_id, content, is_encrypted, created_at, reply_to_id, is_forwarded, forwarded_original_created_at, profiles(display_name)")
       .eq("room_id", roomId)
       .or(`expires_at.is.null,expires_at.gt.${now}`)
       .or(`retention_expires_at.is.null,retention_expires_at.gt.${now}`)
       .order("created_at", { ascending: false })
-      .range(offset, offset + limit - 1)
 
+    if (cursor && isMessageHistoryCursor(cursor)) {
+      query = query
+        .order("id", { ascending: false })
+        .or(`created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`)
+        .limit(limit + 1)
+    } else {
+      // Keep offset pagination compatible for existing clients; chat clients use cursors.
+      const offset = Number(searchParams.get("offset") || "0")
+      if (!Number.isInteger(offset) || offset < 0) {
+        return NextResponse.json({ error: "offset must be a non-negative integer" }, { status: 400 })
+      }
+      query = query
+        .order("id", { ascending: false })
+        .range(offset, offset + limit)
+    }
+
+    const { data, error } = await query
     if (error) throw error
+
+    const hasMore = (data || []).length > limit
+    const pageData = (data || []).slice(0, limit)
+    const nextCursor = hasMore && pageData.length > 0
+      ? {
+          created_at: pageData[pageData.length - 1].created_at,
+          id: pageData[pageData.length - 1].id,
+        }
+      : null
 
     // Never expose the link to a forwarded message's source: it belongs to a
     // group the destination's members may not have access to.
-    const messages = (data || []).map(
-      ({ forwarded_from_message_id: _source, ...message }: Record<string, unknown>) => message,
-    )
+    const messages = pageData
 
-    return NextResponse.json({ messages })
+    return NextResponse.json({ messages, has_more: hasMore, next_cursor: nextCursor })
   } catch (error) {
     console.error("[v0] GET /api/messages error:", error)
     return NextResponse.json({ error: "Failed to fetch messages" }, { status: 500 })
