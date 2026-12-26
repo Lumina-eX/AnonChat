@@ -17,6 +17,7 @@ Included migrations (apply in numeric order):
 - `022_transaction_receipts.sql` (new)
 - `024_message_forwarding.sql` (new — adds `is_forwarded`, `forwarded_from_message_id`, `forwarded_original_created_at` to `messages`)
 - `025_invitation_analytics.sql` (new)
+- `026_message_reporting.sql` (new)
 
 ## How to apply (psql)
 
@@ -39,6 +40,7 @@ psql "$DATABASE_URL" -f scripts/012_group_audit_events.sql
 psql "$DATABASE_URL" -f scripts/015_stellar_transaction_verifications.sql
 psql "$DATABASE_URL" -f scripts/024_message_forwarding.sql
 psql "$DATABASE_URL" -f scripts/025_invitation_analytics.sql
+psql "$DATABASE_URL" -f scripts/026_message_reporting.sql
 ```
 
 ## How to apply (Supabase)
@@ -57,6 +59,7 @@ If the project uses Supabase, maintainers can run the same `psql` commands again
 - `scripts/022_transaction_receipts.sql` creates canonical, hash-unique transaction receipts and append-only lifecycle events for operation-level lookup and auditability.
 - `scripts/024_message_retention.sql` adds group retention policy settings and history, creation-time message expiry, retry tracking, and atomic cleanup functions. It requires the Supabase `service_role` for scheduled cleanup operations.
 - `scripts/025_invitation_analytics.sql` creates `public.invitation_analytics_events` and its recording and aggregation functions. All are restricted to the Supabase `service_role`. See `docs/INVITATION_ANALYTICS_API.md`.
+- `scripts/026_message_reporting.sql` adds private group reports, report status history, active-report deduplication, and authenticated submission/reviewer transition functions. It requires the existing group role, room membership, and multisig migrations.
 - A development-only endpoint (`/api/rooms/seed-test`) was added that seeds a room for an authenticated user. It requires a valid Supabase session; do not enable any service-role or unauthenticated behavior in production without review.
 
 ## Including migrations in PRs
