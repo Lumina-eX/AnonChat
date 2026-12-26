@@ -1,13 +1,14 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { generateNonce } from "@/lib/auth/stellar-verify";
+import { generateChallenge } from "@/lib/auth/stellar-verify";
 import { validateWalletAddressWithMessage } from "@/lib/auth/validation";
 
 /**
  * POST /api/auth/nonce
  * Body: { walletAddress: string }
  *
- * Returns a one-time nonce the client must sign with their Stellar wallet.
- * The nonce is stored server-side and expires in 5 minutes.
+ * Returns { nonce, issuedAt, expiresAt }. `nonce` is the one-time challenge
+ * the client must sign as-is with their Stellar wallet; its timestamps are
+ * part of the signed string. Lifetime: WALLET_CHALLENGE_TTL_SECONDS.
  * 
  * Requirements: 2.1, 2.2, 2.3, 5.1, 5.3, 5.4, 7.5
  */
@@ -26,12 +27,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Generate nonce with 5-minute expiration
-    const nonce = await generateNonce(walletAddress);
-    
+    const { challenge, issuedAt, expiresAt } = await generateChallenge(walletAddress);
+
     console.log(`[wallet-auth] /api/auth/nonce generated nonce for wallet: ${walletAddress.substring(0, 8)}...`);
 
-    return NextResponse.json({ nonce }, { status: 200 });
+    return NextResponse.json(
+      { nonce: challenge, issuedAt, expiresAt },
+      { status: 200 },
+    );
   } catch (err) {
     console.error("[wallet-auth] /api/auth/nonce error:", err);
     return NextResponse.json(

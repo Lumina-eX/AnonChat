@@ -1,5 +1,9 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { consumeNonce, verifyWalletSignature } from "@/lib/auth/stellar-verify";
+import {
+  CHALLENGE_ERROR_MESSAGES,
+  consumeChallenge,
+  verifyWalletSignature,
+} from "@/lib/auth/stellar-verify";
 import { createClient } from "@/lib/supabase/server";
 import { deterministicPassword } from "@/lib/auth/password";
 import { validateWalletAddressWithMessage } from "@/lib/auth/validation";
@@ -40,23 +44,24 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ── 2. Consume the nonce (one-time use, expires after 5 min) ────────────
-    const nonce = await consumeNonce(walletAddress);
-    if (!nonce) {
-      console.warn(`[wallet-auth] /api/auth/wallet-login nonce rejection: missing or expired for wallet: ${walletAddress.substring(0, 8)}...`);
+    // ── 2. Consume the challenge (atomic one-time use, server-side times) ───
+    const consumed = await consumeChallenge(walletAddress);
+    if (!consumed.ok) {
+      console.warn(`[wallet-auth] /api/auth/wallet-login challenge rejected (${consumed.code}) for wallet: ${walletAddress.substring(0, 8)}...`);
       return NextResponse.json(
-        { error: "Nonce not found or expired. Request a new nonce." },
+        { error: CHALLENGE_ERROR_MESSAGES[consumed.code], code: consumed.code },
         { status: 401 },
       );
     }
 
-    // ── 3. Verify the signature ──────────────────────────────────────────────
-    const isValid = verifyWalletSignature(walletAddress, nonce, signature);
+    // ── 3. Verify the signature against the stored challenge ────────────────
+    const isValid = verifyWalletSignature(walletAddress, consumed.challenge, signature);
     if (!isValid) {
       console.warn(`[wallet-auth] /api/auth/wallet-login signature verification failed for wallet: ${walletAddress.substring(0, 8)}...`);
       return NextResponse.json(
         {
           error: "Signature verification failed. Wallet ownership not proved.",
+          code: "SIGNATURE_INVALID",
         },
         { status: 401 },
       );
