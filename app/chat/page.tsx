@@ -174,7 +174,9 @@ function ChatPageInner() {
   >({});
   
   // Pagination state per room
-  const [messageOffsets, setMessageOffsets] = useState<Record<string, number>>({});
+  const [messageCursors, setMessageCursors] = useState<
+    Record<string, { created_at: string; id: string } | null>
+  >({});
   const [hasMoreMessages, setHasMoreMessages] = useState<Record<string, boolean>>({});
   const [isLoadingMoreMessages, setIsLoadingMoreMessages] = useState<Record<string, boolean>>({});
   const [isLoadingMessagesByRoom, setIsLoadingMessagesByRoom] = useState<
@@ -406,7 +408,7 @@ function ChatPageInner() {
   const fetchRoomLastMessagePreview = useCallback(async (roomId: string) => {
     try {
       const response = await fetch(
-        `/api/messages?room_id=${encodeURIComponent(roomId)}&limit=1&offset=0`,
+        `/api/messages?room_id=${encodeURIComponent(roomId)}&limit=1`,
       );
       if (!response.ok) {
         return {
@@ -541,12 +543,16 @@ function ChatPageInner() {
   }, [fetchRoomLastMessagePreview, searchParams, router]);
 
   const fetchMessagesForRoom = useCallback(
-    async (roomId: string, offset = 0, append = false) => {
+    async (
+      roomId: string,
+      cursor?: { created_at: string; id: string } | null,
+      append = false,
+    ) => {
       // Prevent concurrent requests for the same room
       if (loadingRef.current[roomId]) return;
       
       loadingRef.current[roomId] = true;
-      if (offset === 0) {
+      if (!append) {
         setIsLoadingMessagesByRoom((prev) => ({ ...prev, [roomId]: true }));
       } else {
         setIsLoadingMoreMessages((prev) => ({ ...prev, [roomId]: true }));
@@ -554,9 +560,15 @@ function ChatPageInner() {
       
       try {
         const pageSize = 50;
-        const response = await fetch(
-          `/api/messages?room_id=${encodeURIComponent(roomId)}&limit=${pageSize}&offset=${offset}`,
-        );
+        const params = new URLSearchParams({
+          room_id: roomId,
+          limit: String(pageSize),
+        });
+        if (cursor) {
+          params.set("before_created_at", cursor.created_at);
+          params.set("before_id", cursor.id);
+        }
+        const response = await fetch(`/api/messages?${params.toString()}`);
         const data = await response.json();
         if (!response.ok || data.error) {
           throw new Error(data.error || "Failed to fetch messages");
@@ -588,14 +600,14 @@ function ChatPageInner() {
           [roomId]: append ? [...parsed, ...(prev[roomId] || [])] : parsed,
         }));
 
-        setMessageOffsets((prev) => ({
+        setMessageCursors((prev) => ({
           ...prev,
-          [roomId]: offset + fetchedMessages.length,
+          [roomId]: data.next_cursor ?? null,
         }));
 
         setHasMoreMessages((prev) => ({
           ...prev,
-          [roomId]: fetchedMessages.length === pageSize,
+          [roomId]: Boolean(data.has_more),
         }));
       } catch (error) {
         console.error("Failed to fetch messages", error);
@@ -625,10 +637,11 @@ function ChatPageInner() {
         return;
       }
       
-      const currentOffset = messageOffsets[roomId] || 0;
-      await fetchMessagesForRoom(roomId, currentOffset, true);
+      const cursor = messageCursors[roomId];
+      if (!cursor) return;
+      await fetchMessagesForRoom(roomId, cursor, true);
     },
-    [isLoadingMoreMessages, hasMoreMessages, messageOffsets, fetchMessagesForRoom],
+    [isLoadingMoreMessages, hasMoreMessages, messageCursors, fetchMessagesForRoom],
   );
 
   const fetchMemberCount = useCallback(async (roomId: string) => {
