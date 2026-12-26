@@ -40,6 +40,36 @@ const network = getExpectedNetwork(); // "testnet" | "mainnet"
 const passphrase = networkToPassphrase(network);
 ```
 
+### `account-information.ts`
+**Validated, normalized account information from the configured Horizon network**
+
+`getStellarAccountInformation(publicKey)` rejects malformed public keys before
+making a request and returns either an active account with its sequence,
+balances, signers, thresholds, flags, and other account metadata, or an
+`inactive` state for an unfunded/nonexistent account. Horizon failures throw
+`StellarAccountInformationError`. Its codes are `invalid_public_key`,
+`configuration_unavailable`, `timeout`, `rate_limited`, `horizon_unavailable`,
+and `horizon_error`; `retryable` is true for timeout, rate-limit, and temporary
+availability failures. The Horizon request timeout uses the centralized
+transaction timeout setting (30 seconds by default).
+
+Successful active and inactive results use a process-local LRU cache with a
+30-second expiration and a 500-entry maximum. Cache keys include network,
+Horizon endpoint, and public key. Errors are never cached or returned as fresh
+account data. Horizon does not provide an account creation timestamp through
+the account endpoint, so this service does not return one.
+
+```typescript
+import { getStellarAccountInformation } from "@/lib/stellar/account-information";
+
+const result = await getStellarAccountInformation(publicKey);
+if (result.status === "inactive") {
+  // The account has not been funded/activated on this network.
+} else {
+  console.log(result.account.sequence, result.account.balances);
+}
+```
+
 ### `explorer-links.ts`
 **Network-aware transaction explorer URL generation**
 
@@ -104,6 +134,7 @@ STELLAR_TRANSACTION_TIMEOUT=30000
 lib/stellar/
 ├── network-config.ts           # Network profiles and configuration
 ├── network-detection.ts        # Client-side network detection
+├── account-information.ts      # Validated, cached Horizon account data
 ├── explorer-links.ts           # Explorer URL generation
 ├── explorer-links.test.ts      # Comprehensive test suite
 └── README.md                   # This file
