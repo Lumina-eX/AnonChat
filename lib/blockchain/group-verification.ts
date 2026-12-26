@@ -1,6 +1,6 @@
 import { validateStellarAddress } from "@/lib/auth/validation";
 import { computeHash } from "@/lib/blockchain/metadata-hash";
-import { memoMatchesGroup } from "@/lib/blockchain/memo";
+import { memoMatchesMetadataAnchor } from "@/lib/blockchain/memo";
 import {
   GroupMetadata,
   GroupVerificationRecord,
@@ -125,6 +125,45 @@ export function evaluateGroupVerification(
     };
   }
 
+  if (transaction.hash.toLowerCase() !== transactionHash.toLowerCase()) {
+    return {
+      verified: false,
+      memoVerified: false,
+      walletOwnershipVerified: false,
+      currentMetadataHash,
+      blockchainMetadataHash,
+      transactionHash,
+      walletAddress,
+      error: "Retrieved transaction hash does not match the stored group transaction",
+    };
+  }
+
+  if (!transaction.successful) {
+    return {
+      verified: false,
+      memoVerified: false,
+      walletOwnershipVerified: false,
+      currentMetadataHash,
+      blockchainMetadataHash,
+      transactionHash,
+      walletAddress,
+      error: "Stellar transaction did not succeed",
+    };
+  }
+
+  if (transaction.networkVerified !== true || transaction.operationsVerified !== true) {
+    return {
+      verified: false,
+      memoVerified: false,
+      walletOwnershipVerified: false,
+      currentMetadataHash,
+      blockchainMetadataHash,
+      transactionHash,
+      walletAddress,
+      error: "Stellar network or expected transaction operation could not be verified",
+    };
+  }
+
   const memoType = transaction.memoType?.toLowerCase();
   if (memoType && memoType !== "text" && memoType !== "memo_text") {
     return {
@@ -139,7 +178,9 @@ export function evaluateGroupVerification(
     };
   }
 
-  const memoVerified = memoMatchesGroup(room.id, transaction.memo);
+  const memoVerified =
+    blockchainMetadataHash !== null &&
+    memoMatchesMetadataAnchor(room.id, blockchainMetadataHash, transaction.memo);
   if (!memoVerified) {
     return {
       verified: false,

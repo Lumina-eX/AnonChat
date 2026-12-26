@@ -1,5 +1,5 @@
 /**
- * GET /api/stellar/memo?memo=grp_2f4a7c9b0e1d6a8c3f5b9d0a
+ * GET /api/stellar/memo?memo=<legacy-group-or-action-commitment>
  *
  * Looks up a group by its Stellar memo identifier.
  * Returns the room record and the associated transaction hash.
@@ -11,7 +11,10 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { type NextRequest, NextResponse } from "next/server";
-import { validateMemoGroupId } from "@/lib/blockchain/memo";
+import {
+  validateActionMemo,
+  validateMemoGroupId,
+} from "@/lib/blockchain/memo";
 import { getTransactionExplorerUrl } from "@/lib/blockchain/stellar-service";
 import {
   logBlockchainOperation,
@@ -30,10 +33,10 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const memoValidation = validateMemoGroupId(memo);
-  if (!memoValidation.valid) {
+  const legacyMemoValidation = validateMemoGroupId(memo);
+  if (!legacyMemoValidation.valid && !validateActionMemo(memo)) {
     return NextResponse.json(
-      { error: `Invalid memo: ${memoValidation.reason}` },
+      { error: "Invalid Stellar group/action memo" },
       { status: 400 },
     );
   }

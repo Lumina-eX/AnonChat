@@ -30,6 +30,8 @@ import {
 } from "@/lib/blockchain/transaction-state-machine";
 import { logBlockchainOperation, generateCorrelationId } from "@/lib/blockchain/logger";
 import type { AuditEventType } from "@/types/blockchain";
+import { createAdminClient } from "@/lib/supabase/server";
+import type { SupabaseClientLike } from "@/lib/blockchain/stellar-service";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -81,9 +83,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (txType === "metadata_hash" && !metadataHash) {
+    if (
+      txType === "metadata_hash" &&
+      (!metadataHash || !/^[a-f0-9]{64}$/i.test(metadataHash))
+    ) {
       return NextResponse.json(
-        { error: "metadataHash is required for type 'metadata_hash'" },
+        { error: "metadataHash must be a SHA-256 hex hash for type 'metadata_hash'" },
         { status: 400 },
       );
     }
@@ -93,6 +98,25 @@ export async function POST(request: NextRequest) {
         { error: "eventId and eventType are required for type 'audit_event'" },
         { status: 400 },
       );
+    }
+
+    let auditEventMetadataHash: string | null = null;
+    if (txType === "audit_event") {
+      const { data: auditEvent, error: auditEventError } = await supabase
+        .from("group_audit_events")
+        .select("event_id, group_id, event_type, metadata_hash, transaction_hash")
+        .eq("event_id", eventId!)
+        .eq("group_id", groupId)
+        .maybeSingle();
+
+      if (auditEventError) throw auditEventError;
+      if (!auditEvent || auditEvent.event_type !== eventType) {
+        return NextResponse.json({ error: "Audit event was not found for this group" }, { status: 404 });
+      }
+      if (metadataHash && metadataHash !== auditEvent.metadata_hash) {
+        return NextResponse.json({ error: "metadataHash does not match the stored audit event" }, { status: 400 });
+      }
+      auditEventMetadataHash = auditEvent.metadata_hash;
     }
 
     // ── Build initial confirmation context ────────────────────────────────────
@@ -131,7 +155,7 @@ export async function POST(request: NextRequest) {
         groupId,
         eventId!,
         eventType!,
-        metadataHash ?? "",
+        auditEventMetadataHash!,
         maxFee,
         { supabase: supabase as any, maxAttempts },
       );
@@ -143,7 +167,7 @@ export async function POST(request: NextRequest) {
         {
           type: "FAIL",
           errorMessage: submissionResult.error ?? "Transaction submission failed.",
-          retryable: true,
+          retryable: submissionResult.retryable ?? false,
         },
         correlationId,
       ));
@@ -154,7 +178,7 @@ export async function POST(request: NextRequest) {
           error: submissionResult.error,
           context: ctx,
         },
-        { status: 422 },
+        { status: submissionResult.retryable ? 503 : 422 },
       );
     }
 
@@ -176,13 +200,49 @@ export async function POST(request: NextRequest) {
     ({ context: ctx } = applyAction(ctx, { type: "START_CONFIRMING" }, correlationId));
 
     // ── Verify on-chain confirmation ──────────────────────────────────────────
+    if (txType === "audit_event") {
+      const { error: linkError } = await supabase
+        .from("group_audit_events")
+        .update({
+          status: "pending",
+          transaction_hash: submissionResult.transactionHash,
+          stellar_memo: submissionResult.auditMemo ?? null,
+          submitted_at: new Date().toISOString(),
+          error_message: null,
+        })
+        .eq("event_id", eventId!)
+        .eq("group_id", groupId);
+      if (linkError) throw linkError;
+    }
+
     const verification = await verifyStellarTransaction({
-      supabase: supabase as any,
+      supabase: createAdminClient() as unknown as SupabaseClientLike,
       transactionHash: submissionResult.transactionHash,
-      groupId,
+      expectedAction: txType === "metadata_hash"
+        ? { type: "metadata_hash", groupId, metadataHash: metadataHash! }
+        : { type: "audit_event", groupId, eventId: eventId! },
     });
 
-    if (verification.verified && verification.ledger) {
+    if (txType === "audit_event") {
+      const { error: eventUpdateError } = await supabase
+        .from("group_audit_events")
+        .update({
+          status: verification.verified
+            ? "submitted"
+            : verification.status === "failed"
+              ? "failed"
+              : "pending",
+          transaction_hash: submissionResult.transactionHash,
+          stellar_memo: submissionResult.auditMemo ?? null,
+          submitted_at: new Date().toISOString(),
+          error_message: verification.error,
+        })
+        .eq("event_id", eventId!)
+        .eq("group_id", groupId);
+      if (eventUpdateError) throw eventUpdateError;
+    }
+
+    if (verification.verified && verification.ledger !== null) {
       // Transition: confirming → confirmed
       ({ context: ctx } = applyAction(
         ctx,
@@ -201,27 +261,43 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Submission succeeded but verification pending (common on testnet under load)
-    // Return submitted state — client can poll for confirmation
-    ({ context: ctx } = applyAction(
-      ctx,
-      {
-        type: "CONFIRM",
-        ledger: 0, // ledger unknown, transaction is on-chain but confirmation pending
-      },
-      correlationId,
-    ));
+    if (verification.status === "failed") {
+      ({ context: ctx } = applyAction(
+        ctx,
+        {
+          type: "FAIL",
+          errorMessage: verification.error ?? "Stellar transaction verification failed",
+          retryable: false,
+        },
+        correlationId,
+      ));
+
+      return NextResponse.json(
+        {
+          success: false,
+          verified: false,
+          error: verification.error,
+          verification,
+          context: ctx,
+          transactionHash: submissionResult.transactionHash,
+        },
+        { status: 422 },
+      );
+    }
 
     return NextResponse.json({
       success: true,
+      verified: false,
       context: ctx,
       transactionHash: submissionResult.transactionHash,
       explorerUrl,
       ledger: verification.ledger,
       feeCharged: submissionResult.feeCharged,
       isDuplicate: submissionResult.isDuplicate ?? false,
-      verificationPending: !verification.verified,
-    });
+      verificationPending: true,
+      retryable: verification.retryable,
+      verification,
+    }, { status: 202 });
   } catch (error: any) {
     logBlockchainOperation(
       "error",

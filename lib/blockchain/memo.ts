@@ -17,6 +17,7 @@ export const STELLAR_MEMO_MAX_BYTES = 28;
 const MEMO_PREFIX = "grp_";
 const MEMO_HASH_HEX_LENGTH = 24;
 const MEMO_PATTERN = /^grp_[a-f0-9]{24}$/;
+const ACTION_MEMO_PATTERN = /^[ma]1_[a-f0-9]{25}$/;
 
 /**
  * Derives a deterministic memo string from a room ID.
@@ -28,6 +29,59 @@ export function deriveMemoGroupId(roomId: string): string {
   const normalizedRoomId = roomId.trim();
   const hash = createHash("sha256").update(normalizedRoomId).digest("hex");
   return `${MEMO_PREFIX}${hash.substring(0, MEMO_HASH_HEX_LENGTH)}`;
+}
+
+function deriveActionMemo(prefix: "m1_" | "a1_", value: string): string {
+  const hash = createHash("sha256").update(value).digest("hex");
+  return `${prefix}${hash.substring(0, 25)}`;
+}
+
+export function deriveMetadataAnchorMemo(roomId: string, metadataHash: string): string {
+  return deriveActionMemo("m1_", `${roomId}:${metadataHash}`);
+}
+
+export function deriveAuditEventMemo(
+  roomId: string,
+  eventId: string,
+  metadataHash: string,
+): string {
+  return deriveActionMemo("a1_", `${roomId}:${eventId}:${metadataHash}`);
+}
+
+export function validateActionMemo(memo: unknown): memo is string {
+  return typeof memo === "string" && ACTION_MEMO_PATTERN.test(memo);
+}
+
+function securelyMatchesMemo(expected: string, actual: string): boolean {
+  const expectedBuffer = Buffer.from(expected, "utf8");
+  const actualBuffer = Buffer.from(actual, "utf8");
+  return (
+    expectedBuffer.length === actualBuffer.length &&
+    timingSafeEqual(Uint8Array.from(expectedBuffer), Uint8Array.from(actualBuffer))
+  );
+}
+
+export function memoMatchesMetadataAnchor(
+  roomId: string,
+  metadataHash: string,
+  onChainMemo: string,
+): boolean {
+  return securelyMatchesMemo(
+    deriveMetadataAnchorMemo(roomId, metadataHash),
+    onChainMemo,
+  );
+}
+
+export function memoMatchesAuditEvent(
+  roomId: string,
+  eventId: string,
+  metadataHash: string,
+  onChainMemo: string,
+): boolean {
+  return securelyMatchesMemo(
+    deriveAuditEventMemo(roomId, eventId, metadataHash),
+    onChainMemo,
+  );
 }
 
 /**
@@ -76,14 +130,5 @@ export function validateMemoGroupId(
  */
 export function memoMatchesGroup(roomId: string, onChainMemo: string): boolean {
   const expected = deriveMemoGroupId(roomId);
-  const expectedBuffer = Buffer.from(expected, "utf8");
-  const actualBuffer = Buffer.from(onChainMemo, "utf8");
-
-  const expectedUint8 = Uint8Array.from(expectedBuffer);
-  const actualUint8 = Uint8Array.from(actualBuffer);
-
-  return (
-    expectedUint8.length === actualUint8.length &&
-    timingSafeEqual(expectedUint8, actualUint8)
-  );
+  return securelyMatchesMemo(expected, onChainMemo);
 }

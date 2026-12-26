@@ -4,10 +4,17 @@ import {
   AuditEventType,
   StellarTransactionResult,
   StellarTransaction,
+  StellarTransactionOperation,
 } from "@/types/blockchain";
 import { loadStellarConfig, isConfigured, getExplorerUrl } from "./stellar-config";
 import { logBlockchainOperation, generateCorrelationId } from "./logger";
-import { deriveMemoGroupId, validateMemoGroupId, STELLAR_MEMO_MAX_BYTES } from "./memo";
+import {
+  deriveAuditEventMemo,
+  deriveMetadataAnchorMemo,
+  validateActionMemo,
+  STELLAR_MEMO_MAX_BYTES,
+} from "./memo";
+import type { StellarEnvironment } from "@/lib/stellar/network-config";
 import { upsertTransactionReceipt } from "./transaction-receipts";
 import { assessWalletBalance, stroopsToXlm, type HorizonBalanceRecord } from "./wallet-balance";
 
@@ -30,6 +37,8 @@ function isRetryableError(error: any): boolean {
   if (
     message.includes("timeout") ||
     message.includes("network") ||
+    message.includes("failed to fetch") ||
+    message.includes("connection") ||
     message.includes("econnreset") ||
     message.includes("econnrefused") ||
     message.includes("enotfound") ||
@@ -116,6 +125,37 @@ type SupabaseTableLike = {
 
 export type SupabaseClientLike = {
   from: (table: string) => SupabaseTableLike;
+  rpc?: (
+    functionName: string,
+    args: Record<string, unknown>,
+  ) => PromiseLike<{ data: unknown; error: any }>;
+};
+
+export type StellarVerificationLookup =
+  | {
+      status: "found";
+      transaction: StellarTransaction;
+      network: StellarEnvironment;
+      expectedSourceAccount: string;
+    }
+  | { status: "not_found"; network: StellarEnvironment }
+  | {
+      status: "unavailable";
+      network: StellarEnvironment | null;
+      retryable: boolean;
+      reason: string;
+    };
+
+type HorizonVerificationTransaction = {
+  hash: string;
+  memo?: string | null;
+  memo_type?: string;
+  ledger_attr?: number;
+  ledger?: number;
+  created_at: string;
+  successful: boolean;
+  source_account: string;
+  operation_count: number;
 };
 
 export type RecordAttemptInput = {
@@ -212,14 +252,32 @@ export async function updateTransactionAttemptStatus(
     lastErrorType?: string;
     lastErrorCode?: string;
     submittedAt?: string;
-    confirmedAt?: string;
-    failedAt?: string;
+    confirmedAt?: string | null;
+    failedAt?: string | null;
     incrementAttempt?: boolean;
-    nextRetryAt?: string;
+    nextRetryAt?: string | null;
   }
 ): Promise<void> {
-  const dbUpdates: Record<string, unknown> = { ...updates };
-  delete dbUpdates.incrementAttempt;
+  const dbUpdates: Record<string, unknown> = {};
+  const columnMappings = {
+    status: "status",
+    stellarTxHash: "stellar_tx_hash",
+    stellarMemo: "stellar_memo",
+    feeCharged: "fee_charged",
+    ledger: "ledger",
+    lastError: "last_error",
+    lastErrorType: "last_error_type",
+    lastErrorCode: "last_error_code",
+    submittedAt: "submitted_at",
+    confirmedAt: "confirmed_at",
+    failedAt: "failed_at",
+    nextRetryAt: "next_retry_at",
+  } as const;
+
+  for (const [inputKey, columnName] of Object.entries(columnMappings)) {
+    const value = updates[inputKey as keyof typeof columnMappings];
+    if (value !== undefined) dbUpdates[columnName] = value;
+  }
 
   if (updates.incrementAttempt) {
     // Atomic increment via raw SQL would be better, but for now fetch and update
@@ -396,19 +454,18 @@ export async function submitMetadataHash(
   }
 
   // Derive the group memo from the room ID
-  const memoGroupId = deriveMemoGroupId(groupId);
+  const memoGroupId = deriveMetadataAnchorMemo(groupId, metadataHash);
 
   // Validate the derived memo before building the transaction
-  const memoValidation = validateMemoGroupId(memoGroupId);
-  if (!memoValidation.valid) {
+  const memoValid = validateActionMemo(memoGroupId);
+  if (!memoValid) {
     logBlockchainOperation("error", "Invalid memo derived for group", {
       groupId,
       memoGroupId,
-      reason: memoValidation.reason,
     }, correlationId);
     return {
       success: false,
-      error: `Memo validation failed: ${memoValidation.reason}`,
+      error: "Action memo validation failed",
     };
   }
 
@@ -527,9 +584,7 @@ export async function submitMetadataHash(
 
     const transaction = new StellarSdk.TransactionBuilder(account, {
       fee: feeToUse,
-      networkPassphrase: config.network === "testnet"
-        ? StellarSdk.Networks.TESTNET
-        : StellarSdk.Networks.PUBLIC,
+      networkPassphrase: config.networkPassphrase,
     })
       .addOperation(
         StellarSdk.Operation.payment({
@@ -578,7 +633,7 @@ export async function submitMetadataHash(
         feeCharged,
         ledger: result.ledger,
         submittedAt: new Date().toISOString(),
-        confirmedAt: new Date().toISOString(),
+        confirmedAt: null,
         incrementAttempt: true,
       });
       try {
@@ -586,10 +641,10 @@ export async function submitMetadataHash(
           supabase: options.supabase,
           transactionHash: result.hash,
           operationId: attemptId,
-          status: "confirmed",
+          status: "pending",
           ledgerSequence: result.ledger,
           blockTimestamp: (result as any).created_at ?? null,
-          confirmedAt: new Date().toISOString(),
+          confirmedAt: null,
           metadata: { group_id: groupId, submission_type: "metadata_hash", memo: memoGroupId },
         });
       } catch (receiptError) {
@@ -637,13 +692,13 @@ export async function submitMetadataHash(
         : undefined;
 
       await updateTransactionAttemptStatus(options.supabase, attemptId, {
-        status: "failed",
+        status: retryable ? "pending" : "failed",
         lastError: errorMessage,
         lastErrorType: errorType,
         lastErrorCode: errorCode,
-        failedAt: new Date().toISOString(),
+        failedAt: retryable ? null : new Date().toISOString(),
         incrementAttempt: true,
-        nextRetryAt,
+        nextRetryAt: nextRetryAt ?? null,
       });
     }
 
@@ -653,7 +708,7 @@ export async function submitMetadataHash(
           supabase: options.supabase,
           transactionHash,
           operationId: attemptId,
-          status: "failed",
+          status: retryable ? "pending" : "failed",
           errorMessage,
           metadata: { group_id: groupId, submission_type: "metadata_hash", memo: memoGroupId },
         });
@@ -688,6 +743,7 @@ export async function submitMetadataHash(
       error: userError,
       attemptId,
       isDuplicate: false,
+      retryable,
     };
   }
 }
@@ -734,12 +790,11 @@ export async function submitAuditEvent(
     };
   }
 
-  const auditMemo = deriveMemoGroupId(groupId);
-  const memoValidation = validateMemoGroupId(auditMemo);
-  if (!memoValidation.valid) {
+  const auditMemo = deriveAuditEventMemo(groupId, eventId, metadataHash);
+  if (!validateActionMemo(auditMemo)) {
     return {
       success: false,
-      error: `Audit memo validation failed: ${memoValidation.reason}`,
+      error: "Audit action memo validation failed",
     };
   }
 
@@ -807,9 +862,7 @@ export async function submitAuditEvent(
 
     const transaction = new StellarSdk.TransactionBuilder(account, {
       fee: feeToUse,
-      networkPassphrase: config.network === "testnet"
-        ? StellarSdk.Networks.TESTNET
-        : StellarSdk.Networks.PUBLIC,
+      networkPassphrase: config.networkPassphrase,
     })
       .addOperation(
         StellarSdk.Operation.payment({
@@ -859,7 +912,7 @@ export async function submitAuditEvent(
         feeCharged,
         ledger: result.ledger,
         submittedAt: new Date().toISOString(),
-        confirmedAt: new Date().toISOString(),
+        confirmedAt: null,
         incrementAttempt: true,
       });
       try {
@@ -867,10 +920,10 @@ export async function submitAuditEvent(
           supabase: options.supabase,
           transactionHash: result.hash,
           operationId: eventId,
-          status: "confirmed",
+          status: "pending",
           ledgerSequence: result.ledger,
           blockTimestamp: (result as any).created_at ?? null,
-          confirmedAt: new Date().toISOString(),
+          confirmedAt: null,
           metadata: { group_id: groupId, submission_type: "audit_event", memo: auditMemo },
         });
       } catch (receiptError) {
@@ -921,13 +974,13 @@ export async function submitAuditEvent(
         : undefined;
 
       await updateTransactionAttemptStatus(options.supabase, attemptId, {
-        status: "failed",
+        status: retryable ? "pending" : "failed",
         lastError: errorMessage,
         lastErrorType: errorType,
         lastErrorCode: errorCode,
-        failedAt: new Date().toISOString(),
+        failedAt: retryable ? null : new Date().toISOString(),
         incrementAttempt: true,
-        nextRetryAt,
+        nextRetryAt: nextRetryAt ?? null,
       });
     }
 
@@ -937,7 +990,7 @@ export async function submitAuditEvent(
           supabase: options.supabase,
           transactionHash,
           operationId: eventId,
-          status: "failed",
+          status: retryable ? "pending" : "failed",
           errorMessage,
           metadata: { group_id: groupId, submission_type: "audit_event", memo: auditMemo },
         });
@@ -967,81 +1020,218 @@ export async function submitAuditEvent(
       error: userError,
       attemptId,
       isDuplicate: false,
+      retryable,
     };
   }
 }
 
-/**
- * Retrieves a transaction from the Stellar blockchain with retry.
- */
-export async function getTransaction(
-  txHash: string,
-  maxAttempts: number = 2
-): Promise<StellarTransaction | null> {
-  const correlationId = generateCorrelationId();
+function responseStatus(error: unknown): number | null {
+  if (!error || typeof error !== "object" || !("response" in error)) return null;
+  const response = error.response;
+  if (!response || typeof response !== "object" || !("status" in response)) return null;
+  return typeof response.status === "number" ? response.status : null;
+}
 
-  if (!isConfigured()) {
-    logBlockchainOperation("warn", "Cannot retrieve transaction - configuration missing", {
-      transactionHash: txHash,
-    }, correlationId);
-    return null;
+function fieldString(value: unknown, key: string): string | null {
+  if (!value || typeof value !== "object" || !(key in value)) return null;
+  const field = (value as Record<string, unknown>)[key];
+  return typeof field === "string" ? field : null;
+}
+
+async function withVerificationTimeout<T>(
+  request: PromiseLike<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(request),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+}
 
+function matchesAnchorPayment(
+  transaction: StellarTransaction,
+  expectedSourceAccount: string,
+): boolean {
+  const operations = transaction.operations ?? [];
+  return (
+    transaction.source_account === expectedSourceAccount &&
+    transaction.operation_count === 1 &&
+    operations.length === 1 &&
+    operations[0].type === "payment" &&
+    operations[0].from === expectedSourceAccount &&
+    operations[0].to === expectedSourceAccount &&
+    operations[0].assetType === "native" &&
+    operations[0].amount === NATIVE_ANCHOR_AMOUNT
+  );
+}
+
+/**
+ * Fetches authoritative Horizon data and rejects endpoints on a different
+ * Stellar network before transaction details can be accepted.
+ */
+export async function getTransactionForVerification(
+  txHash: string,
+  maxAttempts = 3,
+): Promise<StellarVerificationLookup> {
+  const correlationId = generateCorrelationId();
   const config = loadStellarConfig();
   if (!config) {
-    return null;
+    return {
+      status: "unavailable",
+      network: null,
+      retryable: false,
+      reason: "Stellar verification is not configured",
+    };
   }
 
-  let lastError: any;
+  let sourceAccount: string;
+  try {
+    sourceAccount = StellarSdk.Keypair.fromSecret(config.sourceSecret).publicKey();
+  } catch {
+    return {
+      status: "unavailable",
+      network: config.network,
+      retryable: false,
+      reason: "Configured Stellar signing account is invalid",
+    };
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const server = new StellarSdk.Horizon.Server(config.horizonUrl);
+      const root = await withVerificationTimeout(
+        server.root(),
+        config.transactionTimeout,
+        "Horizon network check timed out",
+      );
+      if (root.network_passphrase !== config.networkPassphrase) {
+        return {
+          status: "unavailable",
+          network: config.network,
+          retryable: false,
+          reason: "Configured Horizon endpoint is on a different Stellar network",
+        };
+      }
 
-      const transaction = await Promise.race([
-        server.transactions().transaction(txHash).call(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Timeout retrieving transaction")), config.transactionTimeout)
-        ),
-      ]);
+      let rawTransaction: HorizonVerificationTransaction;
+      try {
+        rawTransaction = await withVerificationTimeout(
+          server.transactions().transaction(txHash).call(),
+          config.transactionTimeout,
+          "Horizon transaction lookup timed out",
+        ) as HorizonVerificationTransaction;
+      } catch (error) {
+        if (responseStatus(error) === 404) {
+          return { status: "not_found", network: config.network };
+        }
+        throw error;
+      }
 
-      const ledger = (transaction as { ledger_attr?: number }).ledger_attr;
+      const operationPage = await withVerificationTimeout(
+        server.operations().forTransaction(txHash).limit(100).call(),
+        config.transactionTimeout,
+        "Horizon operation lookup timed out",
+      );
+      const records = (operationPage as { records?: unknown[] }).records ?? [];
+      const operations: StellarTransactionOperation[] = records.map((operation) => ({
+        type: fieldString(operation, "type") ?? "",
+        from: fieldString(operation, "from"),
+        to: fieldString(operation, "to"),
+        assetType: fieldString(operation, "asset_type"),
+        amount: fieldString(operation, "amount"),
+      }));
+
+      const ledgerValue =
+        (rawTransaction as { ledger_attr?: number; ledger?: number }).ledger_attr ??
+        (rawTransaction as { ledger?: number }).ledger;
+      const ledger = typeof ledgerValue === "number" && Number.isInteger(ledgerValue)
+        ? ledgerValue
+        : 0;
+      const transaction: StellarTransaction = {
+        hash: rawTransaction.hash,
+        memo: rawTransaction.memo || "",
+        memoType: rawTransaction.memo_type,
+        ledger,
+        ledgerCloseTime: rawTransaction.created_at,
+        created_at: rawTransaction.created_at,
+        successful: Boolean(rawTransaction.successful),
+        source_account: rawTransaction.source_account,
+        operation_count: rawTransaction.operation_count,
+        operations,
+        network: config.network,
+        networkPassphrase: root.network_passphrase,
+        networkVerified: true,
+        operationsVerified: false,
+      };
+      transaction.operationsVerified = matchesAnchorPayment(transaction, sourceAccount);
 
       return {
-        hash: transaction.hash,
-        memo: transaction.memo || "",
-        memoType: (transaction as any).memo_type,
-        ledger: ledger ?? 0,
-        created_at: transaction.created_at,
-        successful: Boolean(transaction.successful),
-        source_account: transaction.source_account,
-        operation_count: transaction.operation_count,
+        status: "found",
+        transaction,
+        network: config.network,
+        expectedSourceAccount: sourceAccount,
       };
-    } catch (error: any) {
-      lastError = error;
+    } catch (error) {
       const retryable = isRetryableError(error);
-
-      if (attempt < maxAttempts && retryable) {
+      const status = responseStatus(error);
+      if (retryable && attempt < maxAttempts) {
         const delay = calculateBackoffDelay(attempt);
-        logBlockchainOperation("warn", `Retrying getTransaction (attempt ${attempt}/${maxAttempts})`, {
+        logBlockchainOperation("warn", "Retrying Stellar verification lookup", {
           transactionHash: txHash,
+          attempt,
           delay,
-          error: error.message,
+          responseStatus: status,
         }, correlationId);
         await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
       }
+
+      logBlockchainOperation("error", "Stellar verification lookup unavailable", {
+        transactionHash: txHash,
+        attempt,
+        retryable,
+        responseStatus: status,
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      }, correlationId);
+
+      return {
+        status: "unavailable",
+        network: config.network,
+        retryable,
+        reason: retryable
+          ? "Horizon is temporarily unavailable; retry verification"
+          : "Horizon could not provide verifiable transaction details",
+      };
     }
   }
 
-  logBlockchainOperation("error", "Failed to retrieve transaction", {
-    transactionHash: txHash,
-    error: {
-      type: lastError?.name || "UnknownError",
-      message: lastError?.message || "Unknown error occurred",
-    },
-  }, correlationId);
+  return {
+    status: "unavailable",
+    network: config.network,
+    retryable: true,
+    reason: "Horizon is temporarily unavailable; retry verification",
+  };
+}
 
-  return null;
+/**
+ * Retrieves an anchor transaction only after verifying network and operation
+ * details. Callers must still validate the action-specific memo and metadata.
+ */
+export async function getTransaction(
+  txHash: string,
+  maxAttempts = 3,
+): Promise<StellarTransaction | null> {
+  const lookup = await getTransactionForVerification(txHash, maxAttempts);
+  if (lookup.status !== "found") return null;
+  return lookup.transaction;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { deriveMemoGroupId } from "@/lib/blockchain/memo";
+import { deriveMetadataAnchorMemo } from "@/lib/blockchain/memo";
 import { computeHash } from "@/lib/blockchain/metadata-hash";
 import {
   buildGroupMetadata,
@@ -25,12 +25,15 @@ const baseRoom = {
 function makeTransaction(
   overrides: Partial<StellarTransaction> = {},
 ): StellarTransaction {
+  const metadataHash = computeHash(buildGroupMetadata(baseRoom));
   return {
     hash: baseRoom.stellar_tx_hash!,
-    memo: deriveMemoGroupId(baseRoom.id),
+    memo: deriveMetadataAnchorMemo(baseRoom.id, metadataHash),
     ledger: 1,
     created_at: "2026-01-01T00:00:00.000Z",
     successful: true,
+    networkVerified: true,
+    operationsVerified: true,
     ...overrides,
   };
 }
@@ -59,9 +62,20 @@ describe("group verification logic", () => {
     expect(result.error).toContain("Could not retrieve");
   });
 
-  it("rejects verification when memo does not match group", () => {
+  it("rejects successful-looking transactions without validated network and operation data", () => {
+    const metadataHash = computeHash(buildGroupMetadata(baseRoom));
+    const result = evaluateGroupVerification(
+      { ...baseRoom, metadata_hash: metadataHash },
+      makeTransaction({ networkVerified: false }),
+    );
+
+    expect(result.verified).toBe(false);
+    expect(result.error).toContain("network or expected transaction operation");
+  });
+
+  it("rejects verification when memo does not match the metadata action", () => {
     const transaction = makeTransaction({
-      memo: "grp_wrongmemo000",
+      memo: "m1_wrongmemo0000000000000000",
     });
 
     const result = evaluateGroupVerification(baseRoom, transaction);
@@ -77,7 +91,9 @@ describe("group verification logic", () => {
       owner_wallet: null,
     });
     const metadataHash = computeHash(metadata);
-    const transaction = makeTransaction();
+    const transaction = makeTransaction({
+      memo: deriveMetadataAnchorMemo(baseRoom.id, metadataHash),
+    });
 
     const result = evaluateGroupVerification(
       {
@@ -95,12 +111,15 @@ describe("group verification logic", () => {
 
   it("rejects verification when metadata hash does not match anchored record", () => {
     const metadata = buildGroupMetadata(baseRoom);
-    const transaction = makeTransaction();
+    const metadataHash = computeHash(metadata);
+    const transaction = makeTransaction({
+      memo: deriveMetadataAnchorMemo(baseRoom.id, metadataHash),
+    });
 
     const result = evaluateGroupVerification(
       {
         ...baseRoom,
-        metadata_hash: computeHash(metadata),
+        metadata_hash: metadataHash,
         name: "Changed Name",
       },
       transaction,
@@ -113,7 +132,9 @@ describe("group verification logic", () => {
   it("verifies a fully anchored group with matching memo and wallet", () => {
     const metadata = buildGroupMetadata(baseRoom);
     const metadataHash = computeHash(metadata);
-    const transaction = makeTransaction();
+    const transaction = makeTransaction({
+      memo: deriveMetadataAnchorMemo(baseRoom.id, metadataHash),
+    });
 
     const result = evaluateGroupVerification(
       {
@@ -131,8 +152,10 @@ describe("group verification logic", () => {
 
   it("accepts Stellar memo type values returned as MEMO_TEXT", () => {
     const metadata = buildGroupMetadata(baseRoom);
+    const metadataHash = computeHash(metadata);
     const transaction = makeTransaction({
       memoType: "MEMO_TEXT",
+      memo: deriveMetadataAnchorMemo(baseRoom.id, metadataHash),
     });
 
     const result = evaluateGroupVerification(
@@ -149,8 +172,10 @@ describe("group verification logic", () => {
 
   it("rejects matching group memos when Stellar memo type is not text", () => {
     const metadata = buildGroupMetadata(baseRoom);
+    const metadataHash = computeHash(metadata);
     const transaction = makeTransaction({
       memoType: "MEMO_HASH",
+      memo: deriveMetadataAnchorMemo(baseRoom.id, metadataHash),
     });
 
     const result = evaluateGroupVerification(
@@ -202,7 +227,7 @@ describe("verification badge UI state", () => {
         error: null,
       },
       "https://stellar.expert/explorer/testnet/tx/tx",
-      deriveMemoGroupId(baseRoom.id),
+      deriveMetadataAnchorMemo(baseRoom.id, "abc"),
     );
 
     expect(getVerificationBadgeState(response, false, null)).toEqual({

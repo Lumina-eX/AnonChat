@@ -5,10 +5,10 @@ import {
   toVerificationRecord,
   toVerificationResponse,
 } from "@/lib/blockchain/group-verification";
-import {
-  getTransaction,
-  getTransactionExplorerUrl,
-} from "@/lib/blockchain/stellar-service";
+import { getTransactionExplorerUrl } from "@/lib/blockchain/stellar-service";
+import { verifyStellarTransaction } from "@/lib/blockchain/transaction-verification";
+import { createAdminClient } from "@/lib/supabase/server";
+import type { SupabaseClientLike } from "@/lib/blockchain/stellar-service";
 import {
   logBlockchainOperation,
   generateCorrelationId,
@@ -56,11 +56,22 @@ export async function GET(
       return NextResponse.json({ error: "Room not found" }, { status: 404 });
     }
 
-    const transaction = room.stellar_tx_hash
-      ? await getTransaction(room.stellar_tx_hash)
+    const verification = room.stellar_tx_hash && room.metadata_hash
+      ? await verifyStellarTransaction({
+          supabase: createAdminClient() as unknown as SupabaseClientLike,
+          transactionHash: room.stellar_tx_hash,
+          expectedAction: { type: "metadata_hash", groupId: roomId },
+        })
+      : null;
+    const transaction = verification?.verified
+      ? verification.transaction ?? null
       : null;
 
-    const evaluation = evaluateGroupVerification(room, transaction);
+    const baseEvaluation = evaluateGroupVerification(room, transaction);
+    const evaluation =
+      verification && !verification.verified
+        ? { ...baseEvaluation, error: verification.error }
+        : baseEvaluation;
     const explorerUrl = room.stellar_tx_hash
       ? getTransactionExplorerUrl(room.stellar_tx_hash)
       : null;
@@ -98,7 +109,11 @@ export async function GET(
       transaction?.memo ?? null,
     );
 
-    return NextResponse.json(response);
+    return NextResponse.json({
+      ...response,
+      verificationStatus: verification?.status ?? null,
+      retryable: verification?.retryable ?? false,
+    });
   } catch (error: unknown) {
     const err = error as Error;
     logBlockchainOperation(
